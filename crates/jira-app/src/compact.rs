@@ -79,22 +79,140 @@ impl View {
     }
 }
 
+/// Key of a read result that carries the display name of every field the
+/// server knows, for `--only` to tell a field that is empty on this issue
+/// from a name that matches nothing. It is not part of what `--full` shows.
+pub const KNOWN_FIELDS: &str = "knownFields";
+
+/// The complete structure as it is shown: without what only the compact
+/// view needs.
+pub fn complete(mut value: Value) -> Value {
+    if let Some(object) = value.as_object_mut() {
+        object.remove(KNOWN_FIELDS);
+    }
+    value
+}
+
+/// What `--only` can name in a view.
+#[derive(Clone, Copy)]
+struct Vocab {
+    /// The keys of what the view lists: issues, comments, changes.
+    entries: &'static [&'static str],
+    /// The keys inside those, and the paging of a page.
+    nested: &'static [&'static str],
+    /// Whether a custom field is shown with its id (one issue) or by its
+    /// value alone (a list).
+    ids: bool,
+}
+
+const PAGE: [&str; 3] = ["startAt", "maxResults", "total"];
+const ISSUE: [&str; 22] = [
+    "key", "summary", "status", "type", "priority", "assignee", "reporter", "labels", "created", "updated", "description",
+    "attachments", "commentCount", "worklogCount", "links", "subtasks", "fixVersions", "versions", "components",
+    "duedate", "resolution", "parent",
+];
+const INSIDE_AN_ISSUE: [&str; 6] = ["customFields", "accountId", "displayName", "filename", "size", "mimeType"];
+const INSIDE_A_PAGE_OF_ISSUES: [&str; 9] = [
+    "startAt", "maxResults", "total", "customFields", "accountId", "displayName", "filename", "size", "mimeType",
+];
+const ONE_ISSUE: Vocab = Vocab { entries: &ISSUE, nested: &INSIDE_AN_ISSUE, ids: true };
+const A_PAGE_OF_ISSUES: Vocab = Vocab { entries: &ISSUE, nested: &INSIDE_A_PAGE_OF_ISSUES, ids: false };
+const COMMENTS: Vocab = Vocab { entries: &["id", "author", "created", "updated", "body"], nested: &PAGE, ids: false };
+const CHANGES: Vocab =
+    Vocab { entries: &["author", "created", "changes"], nested: &["startAt", "maxResults", "total", "field", "from", "to"], ids: false };
+const WORKLOGS: Vocab = Vocab { entries: &["id", "author", "started", "timeSpent", "seconds", "comment"], nested: &PAGE, ids: false };
+const TRANSITIONS: Vocab = Vocab { entries: &["transitions"], nested: &["id", "name", "to"], ids: false };
+const PROJECT: Vocab = Vocab {
+    entries: &["key", "name", "description", "issueTypes", "versions", "components", "statuses", "priorities", "resolutions"],
+    nested: &["id", "name", "subtask", "released"],
+    ids: false,
+};
+const FIELDS: Vocab = Vocab { entries: &["id", "name", "type"], nested: &[], ids: false };
+
+/// The names of every field a read knows about, from whichever key carries
+/// them; what a result shows without `--only` needs only those with a value.
+fn known_in(full: &Value) -> &Value {
+    full.get(KNOWN_FIELDS).filter(|known| known.is_object()).unwrap_or(&full["names"])
+}
+
 /// A view cut down to the fields in `only`. `key` and `summary` stay on
 /// every issue — without them a row says nothing — and so does the paging.
-pub fn restrict(view: Value, only: Option<&Only>, names: &Value) -> Result<Value, Error> {
+///
+/// A field that is named and exists is there even when it is empty on this
+/// issue, as `null`: whether it has a value is then plain to see. Only a
+/// name that matches nothing the server knows is an error.
+fn restrict(view: Value, only: Option<&Only>, known: &Value, vocab: Vocab) -> Result<Value, Error> {
     let Some(only) = only else { return Ok(view) };
-    let mut used = vec![false; only.0.len()];
-    let restricted = restrict_value(&view, only, names, &mut used);
-    // With nothing to match against — a page without entries — nothing can be unknown.
-    let empty_page = view.as_object().is_some_and(|object| {
-        object.contains_key("total") && object.values().all(|value| value.as_array().is_none_or(|list| list.is_empty()))
-    });
-    if !empty_page {
-        let mut available = Vec::new();
-        available_in(&view, &mut available);
+    let names: BTreeMap<String, String> = known.as_object().into_iter().flatten().filter_map(|(id, name)| Some((id.clone(), name.as_str()?.to_string()))).collect();
+    let (mut used, mut fields) = (vec![false; only.0.len()], Vec::new());
+    for (at, wanted) in only.0.iter().enumerate() {
+        let key = vocab.entries.iter().chain(vocab.nested).any(|key| wanted.eq_ignore_ascii_case(key)) || wanted.eq_ignore_ascii_case("customFields");
+        match if key { None } else { field_named(wanted, &names) } {
+            // A key of the view, or every custom field: nothing to fill in.
+            _ if key => used[at] = true,
+            // A field the server knows; it is filled in below when this issue leaves it empty.
+            Some(id) => {
+                used[at] = true;
+                fields.push(id);
+            }
+            None => {}
+        }
+    }
+    let mut restricted = restrict_value(&view, only, &names, &mut used);
+    // With nothing to match against — a page without entries and no names — nothing can be unknown.
+    let nothing_to_match = names.is_empty()
+        && view.as_object().is_some_and(|object| object.values().all(|value| value.as_array().is_none_or(|list| list.is_empty())));
+    if !nothing_to_match {
+        // What can be named: every key of the view, empty or not, then the custom fields the entries have.
+        let mut available: Vec<String> = vocab.entries.iter().chain(vocab.nested).map(|key| (*key).to_string()).collect();
+        custom_fields_in(&view, &mut available);
         check(only, &used, available)?;
     }
+    fill(&mut restricted, only, &vocab, &names, &fields);
     Ok(restricted)
+}
+
+/// The id of the field a selector names, by id or by display name.
+fn field_named(wanted: &str, names: &BTreeMap<String, String>) -> Option<String> {
+    names.iter().find(|(id, name)| wanted.eq_ignore_ascii_case(id) || name.eq_ignore_ascii_case(wanted)).map(|(id, _)| id.clone())
+}
+
+/// Every entry of the view gets the keys that were named and the custom
+/// fields that were named, when it does not have them: empty, not missing.
+fn fill(value: &mut Value, only: &Only, vocab: &Vocab, names: &BTreeMap<String, String>, fields: &[String]) {
+    match value {
+        Value::Array(list) => list.iter_mut().for_each(|item| fill(item, only, vocab, names, fields)),
+        Value::Object(object) if object.keys().any(|key| vocab.entries.contains(&key.as_str())) => {
+            for key in vocab.entries {
+                if only.hit(key).is_some() && !object.contains_key(*key) {
+                    object.insert((*key).to_string(), Value::Null);
+                }
+            }
+            if !fields.is_empty() {
+                let customs = object.entry("customFields").or_insert_with(|| json!({})).as_object_mut().expect("customFields is an object");
+                for id in fields {
+                    // One this issue has a value for is already there.
+                    let label = label(id, names);
+                    if !customs.contains_key(&label) {
+                        let shown = if vocab.ids { json!({ "id": id, "value": null }) } else { Value::Null };
+                        customs.insert(label, shown);
+                    }
+                }
+            }
+        }
+        // A page, or what wraps a list: only its lists hold entries.
+        Value::Object(object) => object.values_mut().filter(|item| item.is_array()).for_each(|list| fill(list, only, vocab, names, fields)),
+        _ => {}
+    }
+}
+
+/// What a custom field is called in a view: its display name, or its id
+/// where two fields share the name or it has none.
+fn label(id: &str, names: &BTreeMap<String, String>) -> String {
+    match names.get(id) {
+        Some(name) if names.values().filter(|other| *other == name).count() == 1 => name.clone(),
+        _ => id.to_string(),
+    }
 }
 
 /// A name that matched nothing is an error listing what would have matched:
@@ -117,41 +235,21 @@ fn check(only: &Only, used: &[bool], available: Vec<String>) -> Result<(), Error
     }))
 }
 
-/// Every key, field name and field id a selector could name in `value`. An
-/// issue names its own keys — not those of the users and attachments in it —
-/// and its custom fields by name and id.
-fn available_in(value: &Value, out: &mut Vec<String>) {
+/// The custom fields the issues in `value` have a value for, by what they
+/// are called in the view.
+fn custom_fields_in(value: &Value, out: &mut Vec<String>) {
     match value {
-        Value::Array(list) => list.iter().for_each(|item| available_in(item, out)),
-        Value::Object(object) if object.get("key").is_some_and(Value::is_string) => {
-            object.iter().for_each(|(key, item)| {
-                if key == "customFields" { customs_in(item, out) } else { out.push(key.clone()) }
-            })
+        Value::Array(list) => list.iter().for_each(|item| custom_fields_in(item, out)),
+        Value::Object(object) if object.contains_key("customFields") => {
+            object["customFields"].as_object().into_iter().flatten().for_each(|(label, _)| out.push(label.clone()))
         }
-        Value::Object(object) => object.iter().for_each(|(key, item)| {
-            if key == "customFields" {
-                customs_in(item, out);
-            } else if item.is_object() || item.is_array() {
-                available_in(item, out);
-            } else {
-                out.push(key.clone());
-            }
-        }),
+        // A page, or what wraps a list: only its lists hold entries.
+        Value::Object(object) => object.values().filter(|item| item.is_array()).for_each(|list| custom_fields_in(list, out)),
         _ => {}
     }
 }
 
-/// The custom fields of an issue by name and by id.
-fn customs_in(fields: &Value, out: &mut Vec<String>) {
-    fields.as_object().into_iter().flatten().for_each(|(label, entry)| {
-        out.push(label.clone());
-        if let Some(id) = entry.get("id").and_then(Value::as_str) {
-            out.push(id.to_string());
-        }
-    });
-}
-
-fn restrict_value(value: &Value, only: &Only, names: &Value, used: &mut [bool]) -> Value {
+fn restrict_value(value: &Value, only: &Only, names: &BTreeMap<String, String>, used: &mut [bool]) -> Value {
     match value {
         Value::Array(list) => Value::Array(list.iter().map(|item| restrict_value(item, only, names, used)).collect()),
         // An issue.
@@ -210,7 +308,7 @@ fn restrict_value(value: &Value, only: &Only, names: &Value, used: &mut [bool]) 
 
 /// Those of the custom fields that were named, by display name or by id —
 /// or all of them for `customFields`.
-fn restrict_customs(fields: &Value, only: &Only, names: &Value, used: &mut [bool]) -> Value {
+fn restrict_customs(fields: &Value, only: &Only, names: &BTreeMap<String, String>, used: &mut [bool]) -> Value {
     Value::Object(
         fields
             .as_object()
@@ -220,9 +318,7 @@ fn restrict_customs(fields: &Value, only: &Only, names: &Value, used: &mut [bool
                 let by_name = |wanted: &str| {
                     wanted.eq_ignore_ascii_case("customFields")
                         || wanted.eq_ignore_ascii_case(label)
-                        || names.as_object().is_some_and(|names| {
-                            names.iter().any(|(id, name)| name.as_str() == Some(label.as_str()) && wanted.eq_ignore_ascii_case(id))
-                        })
+                        || names.iter().any(|(id, name)| name.as_str() == label.as_str() && wanted.eq_ignore_ascii_case(id))
                 };
                 let hit = only.0.iter().position(|wanted| by_name(wanted));
                 hit.inspect(|&at| used[at] = true).map(|_| (label.clone(), entry.clone()))
@@ -238,7 +334,7 @@ pub fn search(full: &Value, only: Option<&Only>) -> Result<Value, Error> {
     let names = &full["names"];
     let schema = &full["schema"];
     let issues = full["issues"].as_array().map(|list| list.iter().map(|issue| list_row(issue, names, schema)).collect()).unwrap_or_default();
-    restrict(paged(full, "issues", issues), only, names)
+    restrict(paged(full, "issues", issues), only, known_in(full), A_PAGE_OF_ISSUES)
 }
 
 fn list_row(issue: &Value, names: &Value, schema: &Value) -> Value {
@@ -329,7 +425,7 @@ pub fn get_issue(full: &Value, only: Option<&Only>) -> Result<Value, Error> {
     ];
     pairs.extend(rest(fields));
     pairs.push(("customFields", customs(fields, &full["names"], &full["schema"], true)));
-    restrict(keep(pairs), only, &full["names"])
+    restrict(keep(pairs), only, known_in(full), ONE_ISSUE)
 }
 
 /// The comments on an issue, newest first.
@@ -350,7 +446,7 @@ pub fn comments(full: &Value, only: Option<&Only>) -> Result<Value, Error> {
                 .collect()
         })
         .unwrap_or_default();
-    restrict(paged(full, "comments", list), only, &Value::Null)
+    restrict(paged(full, "comments", list), only, &Value::Null, COMMENTS)
 }
 
 /// The change history of an issue, newest first: who changed which field
@@ -389,7 +485,7 @@ pub fn history(full: &Value, only: Option<&Only>) -> Result<Value, Error> {
                 .collect()
         })
         .unwrap_or_default();
-    restrict(paged(full, "history", list), only, &Value::Null)
+    restrict(paged(full, "history", list), only, &Value::Null, CHANGES)
 }
 
 /// The time booked against an issue, newest first.
@@ -411,7 +507,7 @@ pub fn worklog(full: &Value, only: Option<&Only>) -> Result<Value, Error> {
                 .collect()
         })
         .unwrap_or_default();
-    restrict(paged(full, "worklogs", list), only, &Value::Null)
+    restrict(paged(full, "worklogs", list), only, &Value::Null, WORKLOGS)
 }
 
 pub fn transitions(full: &Value, only: Option<&Only>) -> Result<Value, Error> {
@@ -429,7 +525,7 @@ pub fn transitions(full: &Value, only: Option<&Only>) -> Result<Value, Error> {
                 .collect()
         })
         .unwrap_or_default();
-    restrict(json!({ "transitions": list }), only, &Value::Null)
+    restrict(json!({ "transitions": list }), only, &Value::Null, TRANSITIONS)
 }
 
 /// A project's vocabulary: what its issues can be, and what the fields that
@@ -477,6 +573,7 @@ pub fn project(full: &Value, only: Option<&Only>) -> Result<Value, Error> {
         ]),
         only,
         &Value::Null,
+        PROJECT,
     )
 }
 
@@ -497,7 +594,7 @@ pub fn custom_fields(full: &Value, only: Option<&Only>) -> Result<Value, Error> 
             })
             .unwrap_or_default(),
     );
-    restrict(view, only, &Value::Null)
+    restrict(view, only, &Value::Null, FIELDS)
 }
 
 /// How many allowed values a field lists before it says how many there are.
@@ -1152,8 +1249,9 @@ mod tests {
         full["issue"]["fields"]["customfield_10800"] = json!("预发环境");
         let err = super::get_issue(&full, Some(&Only::parse("stauts, 测试环境描述").unwrap())).unwrap_err().to_string();
         assert!(err.contains("'stauts'") && !err.contains("'测试环境描述' here"), "{err}");
-        assert!(err.contains("available: ") && err.contains("'status'") && err.contains("'测试环境描述'") && err.contains("'customfield_10800'"), "{err}");
-        assert!(!err.contains("'displayName'") && !err.contains("'assignee' here"), "the issue's own keys, not those of the users in it: {err}");
+        assert!(err.contains("available: ") && err.contains("'status'") && err.contains("'description'") && err.contains("'测试环境描述'"), "{err}");
+        // The list says what can be named — every key, and custom fields by what they are called — not only what has a value.
+        assert!(err.contains("available: 'key', 'summary', 'status'") && !err.contains("'customfield_10800'"), "{err}");
         // An empty page has nothing to match a name against.
         let empty = json!({ "issues": [], "startAt": 0, "maxResults": 20, "total": 0 });
         assert_eq!(super::search(&empty, Some(&Only::parse("anything").unwrap())).unwrap(), empty);
@@ -1266,6 +1364,48 @@ mod tests {
         let line = json!({ "type": "string", "custom": "com.atlassian.jira.plugin.system.customfieldtypes:textfield" });
         assert_eq!(super::field_value(&json!("*重点*"), false, text(&area)), json!("**重点**"));
         assert_eq!(super::field_value(&json!("*重点*"), false, text(&line)), json!("*重点*"));
+    }
+
+    #[test]
+    fn a_field_that_is_named_is_there_even_when_it_is_empty() {
+        // Nothing but the fields the fixture gives: no description, no Severity.
+        let mut full = with_names(json!({ "issue": issue("PRJ-1") }), json!({ "customfield_10500": "Severity", "customfield_10800": "测试环境描述" }));
+        full["knownFields"] = full["names"].clone();
+        let only = Only::parse("key,description").unwrap();
+        assert_eq!(super::get_issue(&full, Some(&only)).unwrap(), json!({ "key": "PRJ-1", "summary": "登录偶发 500", "description": null }));
+        // … whatever the case of the name, and a custom field counts by name or by id.
+        let only = Only::parse("Description,Assignee,severity,customfield_10800").unwrap();
+        assert_eq!(
+            super::get_issue(&full, Some(&only)).unwrap(),
+            json!({
+                "key": "PRJ-1", "summary": "登录偶发 500", "description": null, "assignee": { "displayName": "张三", "name": "zhangsan" },
+                "customFields": { "Severity": { "id": "customfield_10500", "value": null }, "测试环境描述": { "id": "customfield_10800", "value": null } },
+            })
+        );
+        // A list row shows a custom field by its value alone.
+        let page = json!({ "issues": [full["issue"].clone()], "names": full["names"], "knownFields": full["knownFields"], "total": 1 });
+        let only = Only::parse("key,description,Severity").unwrap();
+        assert_eq!(
+            super::search(&page, Some(&only)).unwrap(),
+            json!({ "issues": [{ "key": "PRJ-1", "summary": "登录偶发 500", "description": null, "customFields": { "Severity": null } }], "total": 1 })
+        );
+        // Without `--only` an empty field is still left out.
+        assert!(get_issue(&full).get("description").is_none() && get_issue(&full).get("customFields").is_none());
+        // A name that is no key and no field is still an error, on an empty page too.
+        let empty = json!({ "issues": [], "total": 0, "knownFields": full["knownFields"] });
+        assert!(super::search(&empty, Some(&Only::parse("Severity").unwrap())).is_ok());
+        assert!(super::search(&empty, Some(&Only::parse("nosuch").unwrap())).is_err());
+    }
+
+    #[test]
+    fn a_key_inside_the_entries_can_be_named_without_being_there() {
+        // A change from nothing to something has no `from`.
+        let full = json!({ "startAt": 0, "maxResults": 20, "total": 1, "history": [{ "author": "李四", "created": CREATED, "changes": [{ "field": "Attachment", "to": "125395" }] }] });
+        assert_eq!(
+            super::history(&full, Some(&Only::parse("author,from,to").unwrap())).unwrap(),
+            json!({ "startAt": 0, "maxResults": 20, "total": 1, "history": [{ "author": "李四", "changes": [{ "to": "125395" }] }] })
+        );
+        assert!(super::history(&full, Some(&Only::parse("body").unwrap())).is_err(), "a comment's key is not a change's");
     }
 
     #[test]

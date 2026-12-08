@@ -40,7 +40,7 @@ pub struct SearchArgs {
     pub start_at: Option<u32>,
     /// Return the complete Jira response (all fields, ids, user accounts) instead of the compact view (default false)
     pub full: Option<bool>,
-    /// Show only these fields of the compact view: comma-separated view keys, field ids or names, e.g. "key,summary,测试结果". Not together with full
+    /// Show only these fields of the compact view: comma-separated view keys, field ids or names, e.g. "key,summary,测试结果". A named field is shown even where it is empty (null). Not together with full
     pub only: Option<String>,
 }
 
@@ -50,7 +50,7 @@ pub struct KeyArgs {
     pub key: String,
     /// Return the complete Jira response (all fields, ids, user accounts) instead of the compact view (default false)
     pub full: Option<bool>,
-    /// Show only these fields of the compact view: comma-separated view keys, field ids or names, e.g. "key,summary,测试结果". Not together with full
+    /// Show only these fields of the compact view: comma-separated view keys, field ids or names, e.g. "key,summary,测试结果". A named field is shown even where it is empty (null). Not together with full
     pub only: Option<String>,
 }
 
@@ -64,7 +64,7 @@ pub struct CommentsArgs {
     pub max_results: Option<u32>,
     /// Return the complete Jira response (all fields, ids, user accounts) instead of the compact view (default false)
     pub full: Option<bool>,
-    /// Show only these fields of the compact view: comma-separated view keys, field ids or names, e.g. "key,summary,测试结果". Not together with full
+    /// Show only these fields of the compact view: comma-separated view keys, field ids or names, e.g. "key,summary,测试结果". A named field is shown even where it is empty (null). Not together with full
     pub only: Option<String>,
 }
 
@@ -78,7 +78,7 @@ pub struct LogArgs {
     pub start_at: Option<u32>,
     /// Return the complete Jira response (all fields, ids, user accounts) instead of the compact view (default false)
     pub full: Option<bool>,
-    /// Show only these fields of the compact view: comma-separated view keys, field ids or names, e.g. "key,summary,测试结果". Not together with full
+    /// Show only these fields of the compact view: comma-separated view keys, field ids or names, e.g. "key,summary,测试结果". A named field is shown even where it is empty (null). Not together with full
     pub only: Option<String>,
 }
 
@@ -88,7 +88,7 @@ pub struct ProjectArgs {
     pub project: String,
     /// Return the complete Jira response (all fields, ids, user accounts) instead of the compact view (default false)
     pub full: Option<bool>,
-    /// Show only these fields of the compact view: comma-separated view keys, field ids or names, e.g. "key,summary,测试结果". Not together with full
+    /// Show only these fields of the compact view: comma-separated view keys, field ids or names, e.g. "key,summary,测试结果". A named field is shown even where it is empty (null). Not together with full
     pub only: Option<String>,
 }
 
@@ -100,7 +100,7 @@ pub struct IssueTypeMetaArgs {
     pub issue_type: String,
     /// Return the complete Jira response (all fields, ids, user accounts) instead of the compact view (default false)
     pub full: Option<bool>,
-    /// Show only these fields of the compact view: comma-separated view keys, field ids or names, e.g. "key,summary,测试结果". Not together with full
+    /// Show only these fields of the compact view: comma-separated view keys, field ids or names, e.g. "key,summary,测试结果". A named field is shown even where it is empty (null). Not together with full
     pub only: Option<String>,
 }
 
@@ -110,7 +110,7 @@ pub struct FieldsArgs {
     pub query: Option<String>,
     /// Return the complete Jira response (all fields, ids, user accounts) instead of the compact view (default false)
     pub full: Option<bool>,
-    /// Show only these fields of the compact view: comma-separated view keys, field ids or names, e.g. "key,summary,测试结果". Not together with full
+    /// Show only these fields of the compact view: comma-separated view keys, field ids or names, e.g. "key,summary,测试结果". A named field is shown even where it is empty (null). Not together with full
     pub only: Option<String>,
 }
 
@@ -280,7 +280,7 @@ where
     call_ops(|| async {
         f().await.and_then(|value| match view {
             View::Compact => compact(&value, only.as_ref()),
-            View::Full => Ok(value),
+            View::Full => Ok(compact::complete(value)),
         })
     })
     .await

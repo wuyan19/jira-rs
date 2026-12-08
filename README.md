@@ -110,7 +110,7 @@ CLI 同步暴露：`get / search / comments / history / worklog / transitions / 
 
 - CLI：stdout 只出 JSON；诊断走 stderr；退出码 `1=config 2=auth 3=api 4=not found`
 - 读命令（`get / search / comments / history / worklog / transitions / project / issue-type-meta / fields`）默认输出**精简视图**：单行 JSON，只含 Agent 用得上的字段，null 与空值不输出，正文为 Markdown。精简视图只改编码、不丢信息——描述、附件 id、类型/版本/流转 id、`fixVersions` 等标准字段都在；自定义字段有值才出现，按**显示名**收在 `customFields` 里（`get` 里带字段 id，可直接用于写入）；去掉的是缩进、`{id, name}` 包装、用户详情，以及值只是 Jira 内部句柄的字段（如 Rank）；空列表照常输出（`"issues": []`）
-- 每个读命令三档范围：默认精简；`--only key,summary,测试结果` 更窄（键名、字段 id 或显示名，`key` 和 `summary` 始终保留，名字写错会报错并列出可用的）；`--full` 完整结构。MCP 对应 `only` 和 `full`（二者互斥）；`JIRA_OUTPUT=full` 可全局回到完整结构。`--full` 是 0.1 的完整结构，外加 0.1 会丢掉的字段（自定义字段等）。**0.2 起默认变更**：依赖旧结构的脚本加 `--full` 即可
+- 每个读命令三档范围：默认精简；`--only key,summary,测试结果` 更窄（键名、字段 id 或显示名，`key` 和 `summary` 始终保留；点名的字段即使为空也出现、值为 `null`；名字写错会报错并列出可用的）；`--full` 完整结构。MCP 对应 `only` 和 `full`（二者互斥）；`JIRA_OUTPUT=full` 可全局回到完整结构。`--full` 是 0.1 的完整结构，外加 0.1 会丢掉的字段（自定义字段等）。**0.2 起默认变更**：依赖旧结构的脚本加 `--full` 即可
 - 评论、变更历史、工时日志默认一页 20 条、**最新在前**，用 `-n` 和 `--start-at` 翻页（分页在本程序里做：Jira 7 的评论和历史接口不分页）。创建元数据里超过 20 个可选值的字段只给数量，用 `--only <字段>` 取完整列表
 - 裸跑 `jira` 打印帮助并退出；`mcp` 永远是显式子命令，不会意外挂住 stdin
 - MCP 模式下 stdout 被 rmcp 传输层独占

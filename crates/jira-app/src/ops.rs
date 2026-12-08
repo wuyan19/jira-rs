@@ -6,6 +6,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::compact::KNOWN_FIELDS;
 use jira_core::{
     build_create_fields, build_update_fields, markdown_to_wiki, resolve_issue_type_id,
     resolve_transition_id, to_markdown, Error, JiraClient,
@@ -20,21 +21,16 @@ use serde_json::{json, Value};
 /// otherwise. Cut here, not by Jira: servers disagree on paging these.
 pub const PAGE: u32 = 20;
 
-/// Display names of the fields with these ids. The names the response
-/// carried come first; for an id it did not cover — a server that ignores
-/// `expand=names`, or a field it left out — all fields are looked up. A field
-/// that stays nameless is left out: a read must not fail over its names.
-async fn field_names(
-    c: &JiraClient,
-    from_response: Option<BTreeMap<String, String>>,
-    ids: Vec<String>,
-) -> BTreeMap<String, String> {
-    let ids: BTreeSet<String> = ids.into_iter().collect();
+/// Display names of every field the server knows. The names the response
+/// carried come first; for a field it did not cover — a server that ignores
+/// `expand=names`, or a field it left out — all fields are looked up. A
+/// field that stays nameless is simply absent: a read must not fail over
+/// its names.
+async fn field_names(c: &JiraClient, from_response: Option<BTreeMap<String, String>>, ids: &[String]) -> BTreeMap<String, String> {
     let mut names = from_response.unwrap_or_default();
     if ids.iter().any(|id| !names.contains_key(id)) {
         names.extend(all_field_names(c).await);
     }
-    names.retain(|id, _| ids.contains(id));
     names
 }
 
@@ -77,7 +73,8 @@ fn window(key: &str, all: Vec<Value>, start_at: Option<u32>, max_results: u32) -
 pub async fn search(c: &JiraClient, jql: &str, start_at: Option<u32>, max_results: u32) -> Result<Value, Error> {
     let mut page = c.search(jql, start_at, max_results).await?;
     let ids: Vec<String> = page.issues.iter().flat_map(|issue| issue.extra_field_ids().map(str::to_string)).collect();
-    let names = field_names(c, page.names.take(), ids.clone()).await;
+    let known = field_names(c, page.names.take(), &ids).await;
+    let names = kept(Some(known.clone()), &ids);
     let schema = kept(page.schema.take(), &ids);
     let mut full = json!({
         "startAt": page.start_at,
@@ -91,13 +88,16 @@ pub async fn search(c: &JiraClient, jql: &str, start_at: Option<u32>, max_result
     if !schema.is_empty() {
         full["schema"] = json!(schema);
     }
+    // For `--only`: a field of this server that the page leaves empty is still a field.
+    full[KNOWN_FIELDS] = json!(known);
     Ok(full)
 }
 
 pub async fn get_issue(c: &JiraClient, key: &str) -> Result<Value, Error> {
     let mut issue = c.get_issue(key).await?;
     let ids: Vec<String> = issue.extra_field_ids().map(str::to_string).collect();
-    let names = field_names(c, issue.names.take(), ids.clone()).await;
+    let known = field_names(c, issue.names.take(), &ids).await;
+    let names = kept(Some(known.clone()), &ids);
     let schema = kept(issue.schema.take(), &ids);
     let desc = issue.description_markdown();
     let mut full = json!({ "issue": issue, "descriptionMarkdown": desc });
@@ -107,6 +107,8 @@ pub async fn get_issue(c: &JiraClient, key: &str) -> Result<Value, Error> {
     if !schema.is_empty() {
         full["schema"] = json!(schema);
     }
+    // For `--only`: a field of this server that the issue leaves empty is still a field.
+    full[KNOWN_FIELDS] = json!(known);
     Ok(full)
 }
 

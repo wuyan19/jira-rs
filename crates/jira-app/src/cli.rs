@@ -263,7 +263,7 @@ fn finish_view(result: Result<Value, Error>, scope: &Scope, compact: Projection)
                 Ok(view) => output::json_compact(&view),
                 Err(e) => finish(Err(e)),
             },
-            View::Full => output::json(&value),
+            View::Full => output::json(&compact::complete(value)),
         },
         Err(e) => finish(Err(e)),
     }

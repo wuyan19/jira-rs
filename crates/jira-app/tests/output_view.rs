@@ -205,6 +205,43 @@ fn fields_are_narrowed_to_a_query() {
     );
 }
 
+/// An issue with neither a description nor a test result, on a server that
+/// knows those fields all the same.
+fn bare_issue() -> Value {
+    json!({
+        "id": "2", "key": "X-2",
+        "names": { "customfield_10800": "测试环境描述", "customfield_10803": "测试结果", "description": "Description", "summary": "Summary" },
+        "fields": { "summary": "没有描述的工单", "status": { "id": "1", "name": "Open" } },
+    })
+}
+
+/// A field that `--only` names is shown even where it is empty: that it has
+/// no value is then an answer, not an error.
+#[test]
+fn a_named_field_that_is_empty_is_shown_as_empty() {
+    let base = fake_jira(vec![("/rest/api/2/issue/X-2?expand=names,schema", bare_issue().to_string())]);
+    let args = ["get", "X-2", "--only", "key,description"];
+    assert_eq!(
+        stdout(&jira(&base, None, &args), &args),
+        json!({ "key": "X-2", "summary": "没有描述的工单", "description": null })
+    );
+    let args = ["get", "X-2", "--only", "key,description,测试结果"];
+    assert_eq!(
+        stdout(&jira(&base, None, &args), &args),
+        json!({
+            "key": "X-2", "summary": "没有描述的工单", "description": null,
+            "customFields": { "测试结果": { "id": "customfield_10803", "value": null } },
+        })
+    );
+    // Without `--only` the empty ones are still left out.
+    let args = ["get", "X-2"];
+    assert_eq!(stdout(&jira(&base, None, &args), &args), json!({ "key": "X-2", "status": "Open", "summary": "没有描述的工单" }));
+    // A name that is no field at all is still an error.
+    let out = jira(&base, None, &["get", "X-2", "--only", "descripton"]);
+    assert_eq!(out.status.code(), Some(4));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("'descripton'"));
+}
+
 /// A Jira that answers each request with the body of the route its path (and
 /// query string) begins with, and nothing else.
 fn fake_jira(routes: Vec<(&'static str, String)>) -> String {

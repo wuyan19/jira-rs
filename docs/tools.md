@@ -12,7 +12,7 @@
 | 更窄 | `only="key,summary,测试结果"` | `--only key,summary,测试结果` | 精简视图里点名的字段 |
 | 完整 | `full=true` | `--full` | 完整结构：全部字段与 id、原始正文 |
 
-- `only` 可以写视图里的键名、字段 id（`customfield_10803`）或显示名（`测试结果`），逗号分隔。`key` 和 `summary` 始终保留；写 `customFields` 表示全部自定义字段。名字写错会报 `not_found` 错误并列出可用的字段，改一次即可。
+- `only` 可以写视图里的键名、字段 id（`customfield_10803`）或显示名（`测试结果`），逗号分隔。`key` 和 `summary` 始终保留；写 `customFields` 表示全部自定义字段。点名的字段即使在这条工单上为空也会出现，值为 `null`——有没有值一目了然，例如 `only="key,description"`。名字写错（既不是视图里的键，也不是服务器上的字段）会报 `not_found` 错误并列出可用的字段，改一次即可。
 - `full` 与 `only` 互斥。环境变量 `JIRA_OUTPUT=full` 可全局回到完整结构。
 
 **精简视图**：只改编码、不丢信息。描述、附件 id、类型/版本/流转 id 都保留；自定义字段有值才出现，按**显示名**收在 `customFields` 里（选项收成值、用户收成显示名、文本转成 Markdown；名字查不到或有重名时用字段 id）。去掉的是缩进、`{id, name}` 包装、用户详情，以及值只是 Jira 内部句柄的字段（如 Rank）。空列表照常输出（如 `"issues": []`），用来区分“没有结果”和调用失败。
