@@ -6,8 +6,9 @@ use serde_json::{json, Value};
 use crate::config::JiraConfig;
 use crate::error::{Error, Result};
 use crate::types::{
-    CommentsPage, CreatemetaWrapper, CreatedIssue, CustomField, Issue, IssueComment, IssueTypeMeta,
-    ProjectConfig, SearchResults, ServerInfo, TransitionsWrapper, UserInfo,
+    ChangeHistory, CommentsPage, CreatemetaWrapper, CreatedIssue, CustomField, Issue, IssueComment,
+    IssueTypeMeta, NamedValue, ProjectConfig, SearchResults, ServerInfo, TransitionsWrapper,
+    UserInfo, Worklog, WorklogPage,
 };
 
 pub struct JiraClient {
@@ -39,19 +40,47 @@ impl JiraClient {
         self.get("/myself").await
     }
 
-    /// `GET /issue/{key}`
+    /// `GET /issue/{key}?expand=names,schema`: `names` maps each field id to
+    /// its display name, which is what makes a custom field readable, and
+    /// `schema` says what kind of field it is.
     pub async fn get_issue(&self, key: &str) -> Result<Issue> {
-        self.get(&format!("/issue/{}", encode_path(key))).await
+        self.get(&format!("/issue/{}?expand=names,schema", encode_path(key))).await
     }
 
     /// `GET /search?jql=...` (API v2 search; works on DC and legacy Cloud).
+    /// Asked for `names` and `schema` as well, like [`Self::get_issue`].
     pub async fn search(&self, jql: &str, start_at: Option<u32>, max_results: u32) -> Result<SearchResults> {
         let start = start_at.unwrap_or(0);
         self.get(&format!(
-            "/search?jql={}&startAt={start}&maxResults={max_results}",
+            "/search?jql={}&startAt={start}&maxResults={max_results}&expand=names,schema",
             percent_encode(jql),
         ))
         .await
+    }
+
+    /// `GET /issue/{key}?expand=changelog`: the whole change history,
+    /// oldest first. It only exists in this form, and a 7.x server returns
+    /// every entry whatever `startAt` and `maxResults` ask for, so nothing
+    /// is trimmed here. The fields are left out: the history is what was
+    /// asked for.
+    pub async fn get_history(&self, key: &str) -> Result<Vec<ChangeHistory>> {
+        let issue: Issue = self.get(&format!("/issue/{}?expand=changelog&fields=summary", encode_path(key))).await?;
+        Ok(issue.changelog.map(|changelog| changelog.histories).unwrap_or_default())
+    }
+
+    /// `GET /issue/{key}/worklog`, every page, oldest first.
+    pub async fn get_worklog(&self, key: &str) -> Result<Vec<Worklog>> {
+        let path = format!("/issue/{}/worklog", encode_path(key));
+        let (mut all, mut start_at) = (Vec::new(), 0u32);
+        loop {
+            let page: WorklogPage = self.get(&format!("{path}?startAt={start_at}&maxResults=1000")).await?;
+            let got = page.worklogs.len();
+            start_at += got as u32;
+            all.extend(page.worklogs);
+            if got == 0 || start_at >= page.total.unwrap_or(0) {
+                return Ok(all);
+            }
+        }
     }
 
     /// `GET /issue/{key}/comment`
@@ -79,6 +108,23 @@ impl JiraClient {
     /// `GET /project/{key}` — issue types and versions overview.
     pub async fn get_project(&self, project: &str) -> Result<ProjectConfig> {
         self.get(&format!("/project/{}", encode_path(project))).await
+    }
+
+    /// `GET /project/{key}/statuses`: the statuses each issue type can take.
+    /// A list on Jira 7, a map keyed by issue type id on newer servers, so
+    /// the caller gets it as it came.
+    pub async fn get_project_statuses(&self, project: &str) -> Result<Value> {
+        self.get(&format!("/project/{}/statuses", encode_path(project))).await
+    }
+
+    /// `GET /priority`
+    pub async fn get_priorities(&self) -> Result<Vec<NamedValue>> {
+        self.get("/priority").await
+    }
+
+    /// `GET /resolution`
+    pub async fn get_resolutions(&self) -> Result<Vec<NamedValue>> {
+        self.get("/resolution").await
     }
 
     /// Createmeta for one project + issue type via the **aggregated** endpoint

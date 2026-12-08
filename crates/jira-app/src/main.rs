@@ -9,6 +9,7 @@
 //! subcommand so an accidental invocation never blocks on stdin.
 
 mod cli;
+mod compact;
 mod mcp;
 mod ops;
 mod output;

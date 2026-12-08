@@ -14,8 +14,8 @@
 //! code page cannot represent become `\uXXXX` escapes inside JSON, so no
 //! data is lost. The MCP server does not use this module.
 //!
-//! All CLI printing goes through [`json`], [`error`] and [`progress`]; CI
-//! rejects raw `print!`-style macros in the CLI modules.
+//! All CLI printing goes through [`json`], [`json_compact`], [`error`] and
+//! [`progress`]; CI rejects raw `print!`-style macros in the CLI modules.
 
 use std::{borrow::Cow, io::{ErrorKind, Write}};
 
@@ -29,7 +29,16 @@ enum Stream {
 
 /// Print `value` as indented JSON on stdout.
 pub fn json(value: &Value) {
-    emit(Stream::Stdout, &encode(&serde_json::to_string_pretty(value).unwrap(), Stream::Stdout, true), b"\n");
+    print(&serde_json::to_string_pretty(value).unwrap());
+}
+
+/// Print `value` as JSON on a single line (the compact view of a read).
+pub fn json_compact(value: &Value) {
+    print(&serde_json::to_string(value).unwrap());
+}
+
+fn print(text: &str) {
+    emit(Stream::Stdout, &encode(text, Stream::Stdout, true), b"\n");
 }
 
 /// Print a diagnostic line on stderr.

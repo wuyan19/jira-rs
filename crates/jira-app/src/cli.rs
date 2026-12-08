@@ -2,15 +2,22 @@
 //!
 //! stdout carries JSON only; diagnostics go to stderr; exit codes:
 //! 1 = config, 2 = auth, 3 = api, 4 = not found.
+//!
+//! Read commands print the compact view (`crate::compact`) on one line — cut
+//! down to the fields of `--only` — or the complete structure indented with
+//! `--full`; the other commands are small enough to print complete.
 
 use std::io::Read;
 
-use clap::{Parser, Subcommand};
+use clap::{Args, Parser, Subcommand};
 use dialoguer::{Input, Password, Select};
 use jira_core::{Auth, Error, JiraClient, JiraConfig, ServerInfo, StoredConfig, UserInfo};
 use serde_json::{json, Value};
 
-use crate::output;
+use crate::{
+    compact::{self, Only, Projection, View},
+    output,
+};
 
 #[derive(Parser)]
 #[command(
@@ -45,7 +52,11 @@ pub enum Command {
     /// Print server info
     ServerInfo,
     /// Fetch one issue by key (description rendered to Markdown)
-    Get { key: String },
+    Get {
+        key: String,
+        #[command(flatten)]
+        view: ViewArgs,
+    },
     /// Search with JQL
     Search {
         jql: String,
@@ -55,23 +66,70 @@ pub enum Command {
         /// Page offset
         #[arg(long)]
         start_at: Option<u32>,
+        #[command(flatten)]
+        view: ViewArgs,
     },
-    /// List comments on an issue (Markdown bodies)
+    /// List comments on an issue (Markdown bodies), newest first
     Comments {
         key: String,
-        #[arg(short = 'n', long)]
-        max_results: Option<u32>,
+        /// Comments per page
+        #[arg(short = 'n', long, default_value_t = crate::ops::PAGE)]
+        max_results: u32,
+        /// Skip this many comments, counting from the newest
         #[arg(long)]
         start_at: Option<u32>,
+        #[command(flatten)]
+        view: ViewArgs,
     },
     /// List available workflow transitions for an issue
-    Transitions { key: String },
+    Transitions {
+        key: String,
+        #[command(flatten)]
+        view: ViewArgs,
+    },
+    /// Show who changed which fields of an issue, newest first
+    History {
+        key: String,
+        /// Changes per page
+        #[arg(short = 'n', long, default_value_t = crate::ops::PAGE)]
+        max_results: u32,
+        /// Skip this many changes, counting from the newest
+        #[arg(long)]
+        start_at: Option<u32>,
+        #[command(flatten)]
+        view: ViewArgs,
+    },
+    /// Show the time booked against an issue, newest first
+    Worklog {
+        key: String,
+        /// Entries per page
+        #[arg(short = 'n', long, default_value_t = crate::ops::PAGE)]
+        max_results: u32,
+        /// Skip this many entries, counting from the newest
+        #[arg(long)]
+        start_at: Option<u32>,
+        #[command(flatten)]
+        view: ViewArgs,
+    },
     /// Show project config: issue types (id+name) and versions
-    Project { project: String },
+    Project {
+        project: String,
+        #[command(flatten)]
+        view: ViewArgs,
+    },
     /// Show create-metadata for a project + issue type (required fields, schemas)
-    IssueTypeMeta { project: String, issue_type: String },
-    /// List all fields incl. custom fields with ids
-    Fields,
+    IssueTypeMeta {
+        project: String,
+        issue_type: String,
+        #[command(flatten)]
+        view: ViewArgs,
+    },
+    /// List all fields incl. custom fields with ids (only those whose id or name contains QUERY)
+    Fields {
+        query: Option<String>,
+        #[command(flatten)]
+        view: ViewArgs,
+    },
     /// Create an issue (write; supports --dry-run)
     Create {
         project: String,
@@ -130,6 +188,24 @@ pub enum Command {
     },
 }
 
+/// `--full` or `--only` on a read command: the complete response instead of
+/// the compact view, or less of it.
+#[derive(Args)]
+pub struct ViewArgs {
+    /// Print the complete response (every field, indented) instead of the compact view
+    #[arg(long)]
+    pub full: bool,
+    /// Show only these fields of the compact view: comma-separated view keys, field ids or names, e.g. "key,summary,测试结果"
+    #[arg(long, value_name = "FIELDS", conflicts_with = "full")]
+    pub only: Option<String>,
+}
+
+/// How a read was asked to be shown.
+struct Scope {
+    view: View,
+    only: Option<Only>,
+}
+
 #[derive(Subcommand)]
 pub enum AuthAction {
     /// Interactive login: verify credentials, then save to the config file
@@ -166,6 +242,7 @@ fn exit_code(e: &Error) -> i32 {
     }
 }
 
+/// Print `value` as indented JSON on stdout, or the error and its exit code.
 fn finish(result: Result<Value, Error>) {
     match result {
         Ok(v) => output::json(&v),
@@ -174,6 +251,35 @@ fn finish(result: Result<Value, Error>) {
             std::process::exit(exit_code(&e));
         }
     }
+}
+
+/// Print the result of a read: the compact view on one line — cut down to
+/// the fields of `--only` — or, with `--full`, the complete structure
+/// indented.
+fn finish_view(result: Result<Value, Error>, scope: &Scope, compact: Projection) {
+    match result {
+        Ok(value) => match scope.view {
+            View::Compact => match compact(&value, scope.only.as_ref()) {
+                Ok(view) => output::json_compact(&view),
+                Err(e) => finish(Err(e)),
+            },
+            View::Full => output::json(&value),
+        },
+        Err(e) => finish(Err(e)),
+    }
+}
+
+/// How a read was asked to be shown. A `JIRA_OUTPUT` that names neither view
+/// is a config error, reported before anything is requested from Jira.
+fn scope(args: &ViewArgs) -> Scope {
+    let view = match View::resolve(args.full) {
+        Ok(view) => view,
+        Err(m) => {
+            output::error(&format!("config error: {m}"));
+            std::process::exit(1);
+        }
+    };
+    Scope { view, only: args.only.as_deref().and_then(Only::parse) }
 }
 
 fn require_config() -> JiraConfig {
@@ -218,40 +324,63 @@ pub async fn run(command: Command) {
             let client = require_client(&cfg);
             finish(async { Ok(json!(client.server_info().await?)) }.await)
         }
-        Command::Get { key } => {
+        Command::Get { key, view } => {
+            let scope = scope(&view);
             let cfg = require_config();
             let client = require_client(&cfg);
-            finish(crate::ops::get_issue(&client, &key).await)
+            finish_view(crate::ops::get_issue(&client, &key).await, &scope, compact::get_issue)
         }
-        Command::Search { jql, max_results, start_at } => {
+        Command::Search { jql, max_results, start_at, view } => {
+            let scope = scope(&view);
             let cfg = require_config();
             let client = require_client(&cfg);
-            finish(crate::ops::search(&client, &jql, start_at, max_results).await)
+            finish_view(crate::ops::search(&client, &jql, start_at, max_results).await, &scope, compact::search)
         }
-        Command::Comments { key, max_results, start_at } => {
+        Command::Comments { key, max_results, start_at, view } => {
+            let scope = scope(&view);
             let cfg = require_config();
             let client = require_client(&cfg);
-            finish(crate::ops::comments(&client, &key, start_at, max_results).await)
+            finish_view(crate::ops::comments(&client, &key, start_at, Some(max_results)).await, &scope, compact::comments)
         }
-        Command::Transitions { key } => {
+        Command::History { key, max_results, start_at, view } => {
+            let scope = scope(&view);
             let cfg = require_config();
             let client = require_client(&cfg);
-            finish(crate::ops::transitions(&client, &key).await)
+            finish_view(crate::ops::history(&client, &key, start_at, Some(max_results)).await, &scope, compact::history)
         }
-        Command::Project { project } => {
+        Command::Worklog { key, max_results, start_at, view } => {
+            let scope = scope(&view);
             let cfg = require_config();
             let client = require_client(&cfg);
-            finish(crate::ops::project_config(&client, &project).await)
+            finish_view(crate::ops::worklog(&client, &key, start_at, Some(max_results)).await, &scope, compact::worklog)
         }
-        Command::IssueTypeMeta { project, issue_type } => {
+        Command::Transitions { key, view } => {
+            let scope = scope(&view);
             let cfg = require_config();
             let client = require_client(&cfg);
-            finish(crate::ops::issue_type_metadata(&client, &project, &issue_type).await)
+            finish_view(crate::ops::transitions(&client, &key).await, &scope, compact::transitions)
         }
-        Command::Fields => {
+        Command::Project { project, view } => {
+            let scope = scope(&view);
             let cfg = require_config();
             let client = require_client(&cfg);
-            finish(crate::ops::custom_fields(&client).await)
+            finish_view(crate::ops::project_config(&client, &project).await, &scope, compact::project)
+        }
+        Command::IssueTypeMeta { project, issue_type, view } => {
+            let scope = scope(&view);
+            let cfg = require_config();
+            let client = require_client(&cfg);
+            finish_view(
+                crate::ops::issue_type_metadata(&client, &project, &issue_type).await,
+                &scope,
+                compact::issue_type_metadata,
+            )
+        }
+        Command::Fields { query, view } => {
+            let scope = scope(&view);
+            let cfg = require_config();
+            let client = require_client(&cfg);
+            finish_view(crate::ops::custom_fields(&client, query.as_deref()).await, &scope, compact::custom_fields)
         }
         Command::Create { project, issue_type, summary, description_md, fields, dry_run } => {
             let cfg = require_config();

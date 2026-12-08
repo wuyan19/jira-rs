@@ -20,9 +20,10 @@ pub use config::{ConfigSource, JiraConfig, StoredConfig};
 pub use error::{Error, Result};
 pub use resolve::{resolve_issue_type_id, resolve_transition_id};
 pub use types::{
-    AttachmentMeta, CommentsPage, CreatemetaProject, CreatemetaWrapper, CreatedIssue, CustomField,
-    FieldMeta, FieldSchema, Issue, IssueFields, IssueTypeMeta, IssueTypeRef, NamedValue,
-    ProjectConfig, SearchResults, ServerInfo, Transition, TransitionsWrapper, UserInfo,
+    AttachmentMeta, ChangeHistory, ChangeItem, ChangelogWrapper, CommentsPage, CreatemetaProject,
+    CreatemetaWrapper, CreatedIssue, CustomField, FieldMeta, FieldSchema, Issue, IssueFields,
+    IssueTypeMeta, IssueTypeRef, NamedValue, ProjectConfig, SearchResults, ServerInfo, Transition,
+    TransitionsWrapper, UserInfo, VersionRef, Worklog, WorklogPage,
 };
 pub use wiki::{markdown_to_wiki, wiki_to_markdown};
 pub use write::{build_comment_body, build_create_fields, build_update_fields};

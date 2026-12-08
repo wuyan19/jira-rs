@@ -4,6 +4,8 @@
 //! body, then either return it (dry run) or send it. Both surfaces get
 //! identical behavior for free.
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use jira_core::{
     build_create_fields, build_update_fields, markdown_to_wiki, resolve_issue_type_id,
     resolve_transition_id, to_markdown, Error, JiraClient,
@@ -14,45 +16,218 @@ use serde_json::{json, Value};
 // Reads
 // ---------------------------------------------------------------------------
 
+/// How many comments, history entries or worklogs a page holds unless asked
+/// otherwise. Cut here, not by Jira: servers disagree on paging these.
+pub const PAGE: u32 = 20;
+
+/// Display names of the fields with these ids. The names the response
+/// carried come first; for an id it did not cover — a server that ignores
+/// `expand=names`, or a field it left out — all fields are looked up. A field
+/// that stays nameless is left out: a read must not fail over its names.
+async fn field_names(
+    c: &JiraClient,
+    from_response: Option<BTreeMap<String, String>>,
+    ids: Vec<String>,
+) -> BTreeMap<String, String> {
+    let ids: BTreeSet<String> = ids.into_iter().collect();
+    let mut names = from_response.unwrap_or_default();
+    if ids.iter().any(|id| !names.contains_key(id)) {
+        names.extend(all_field_names(c).await);
+    }
+    names.retain(|id, _| ids.contains(id));
+    names
+}
+
+/// Id → display name of every field, for a response that named too few.
+async fn all_field_names(c: &JiraClient) -> BTreeMap<String, String> {
+    c.get_fields()
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|field| Some((field.id?, field.name?)))
+        .collect()
+}
+
+/// What the response said about the fields with these ids, and nothing about
+/// the other three hundred.
+fn kept<T>(map: Option<BTreeMap<String, T>>, ids: &[String]) -> BTreeMap<String, T> {
+    let ids: BTreeSet<&String> = ids.iter().collect();
+    map.unwrap_or_default().into_iter().filter(|(id, _)| ids.contains(id)).collect()
+}
+
+/// Newest first: by the moment Jira gives, then by id where two share one.
+fn newest<T>(list: &mut [T], moment: impl Fn(&T) -> Option<String>, id: impl Fn(&T) -> Option<String>) {
+    list.sort_by_key(|item| {
+        let id = id(item).and_then(|id| id.parse::<u64>().ok()).unwrap_or(0);
+        (std::cmp::Reverse(moment(item)), std::cmp::Reverse(id))
+    });
+}
+
+/// A page cut here from a list that is already newest first.
+fn window(key: &str, all: Vec<Value>, start_at: Option<u32>, max_results: u32) -> Value {
+    let start = start_at.unwrap_or(0);
+    json!({
+        "startAt": start,
+        "maxResults": max_results,
+        "total": all.len(),
+        key: all.into_iter().skip(start as usize).take(max_results as usize).collect::<Vec<_>>(),
+    })
+}
+
 pub async fn search(c: &JiraClient, jql: &str, start_at: Option<u32>, max_results: u32) -> Result<Value, Error> {
-    Ok(json!(c.search(jql, start_at, max_results).await?))
-}
-
-pub async fn get_issue(c: &JiraClient, key: &str) -> Result<Value, Error> {
-    let issue = c.get_issue(key).await?;
-    let desc = issue.description_markdown();
-    Ok(json!({ "issue": issue, "descriptionMarkdown": desc }))
-}
-
-pub async fn comments(c: &JiraClient, key: &str, start_at: Option<u32>, max_results: Option<u32>) -> Result<Value, Error> {
-    let page = c.get_comments(key, start_at, max_results).await?;
-    let items: Vec<Value> = page
-        .comments
-        .iter()
-        .map(|cm| {
-            json!({
-                "id": cm.id,
-                "author": cm.author.as_ref().and_then(|a| a.display_name.clone()),
-                "created": cm.created,
-                "updated": cm.updated,
-                "bodyMarkdown": cm.body.as_ref().map(to_markdown),
-            })
-        })
-        .collect();
-    Ok(json!({
-        "comments": items,
+    let mut page = c.search(jql, start_at, max_results).await?;
+    let ids: Vec<String> = page.issues.iter().flat_map(|issue| issue.extra_field_ids().map(str::to_string)).collect();
+    let names = field_names(c, page.names.take(), ids.clone()).await;
+    let schema = kept(page.schema.take(), &ids);
+    let mut full = json!({
         "startAt": page.start_at,
         "maxResults": page.max_results,
         "total": page.total,
-    }))
+        "issues": page.issues,
+    });
+    if !names.is_empty() {
+        full["names"] = json!(names);
+    }
+    if !schema.is_empty() {
+        full["schema"] = json!(schema);
+    }
+    Ok(full)
+}
+
+pub async fn get_issue(c: &JiraClient, key: &str) -> Result<Value, Error> {
+    let mut issue = c.get_issue(key).await?;
+    let ids: Vec<String> = issue.extra_field_ids().map(str::to_string).collect();
+    let names = field_names(c, issue.names.take(), ids.clone()).await;
+    let schema = kept(issue.schema.take(), &ids);
+    let desc = issue.description_markdown();
+    let mut full = json!({ "issue": issue, "descriptionMarkdown": desc });
+    if !names.is_empty() {
+        full["names"] = json!(names);
+    }
+    if !schema.is_empty() {
+        full["schema"] = json!(schema);
+    }
+    Ok(full)
+}
+
+/// The comments on an issue, newest first. Every comment is fetched — Jira 7
+/// ignores `maxResults` here — and the page is cut from them.
+pub async fn comments(c: &JiraClient, key: &str, start_at: Option<u32>, max_results: Option<u32>) -> Result<Value, Error> {
+    let mut comments = c.get_comments(key, None, None).await?.comments;
+    newest(&mut comments, |comment| comment.created.clone(), |comment| comment.id.clone());
+    let all = comments
+        .iter()
+        .map(|comment| {
+            json!({
+                "id": comment.id,
+                "author": comment.author.as_ref().and_then(|author| author.display_name.clone()),
+                "created": comment.created,
+                "updated": comment.updated,
+                "bodyMarkdown": comment.body.as_ref().map(to_markdown),
+            })
+        })
+        .collect();
+    Ok(window("comments", all, start_at, max_results.unwrap_or(PAGE)))
+}
+
+/// Who changed which field of an issue from what to what, newest first.
+/// Jira only hands the history over as a whole; the page is cut from it.
+pub async fn history(c: &JiraClient, key: &str, start_at: Option<u32>, max_results: Option<u32>) -> Result<Value, Error> {
+    let mut histories = c.get_history(key).await?;
+    newest(&mut histories, |entry| entry.created.clone(), |entry| entry.id.clone());
+    let all = histories
+        .iter()
+        .map(|entry| {
+            json!({
+                "id": entry.id,
+                "author": entry.author.as_ref().and_then(|author| author.display_name.clone()),
+                "created": entry.created,
+                // What Jira shows for the value, when it shows more than the id.
+                "changes": entry.items.iter().map(|item| json!({
+                    "field": item.field,
+                    "from": item.from_string.as_ref().or(item.from.as_ref()),
+                    "to": item.to_string.as_ref().or(item.to.as_ref()),
+                })).collect::<Vec<_>>(),
+            })
+        })
+        .collect();
+    Ok(window("history", all, start_at, max_results.unwrap_or(PAGE)))
+}
+
+/// The time booked against an issue, newest first.
+pub async fn worklog(c: &JiraClient, key: &str, start_at: Option<u32>, max_results: Option<u32>) -> Result<Value, Error> {
+    let mut logs = c.get_worklog(key).await?;
+    newest(&mut logs, |log| log.started.clone(), |log| log.id.clone());
+    let all = logs
+        .iter()
+        .map(|log| {
+            json!({
+                "id": log.id,
+                "author": log.author.as_ref().and_then(|author| author.display_name.clone()),
+                "created": log.created,
+                "updated": log.updated,
+                "started": log.started,
+                "timeSpent": log.time_spent,
+                "timeSpentSeconds": log.time_spent_seconds,
+                "comment": log.comment.as_ref().map(|text| to_markdown(&json!(text))),
+            })
+        })
+        .collect();
+    Ok(window("worklogs", all, start_at, max_results.unwrap_or(PAGE)))
 }
 
 pub async fn transitions(c: &JiraClient, key: &str) -> Result<Value, Error> {
     Ok(json!(c.get_transitions(key).await?))
 }
 
+/// What an issue of a project can be, and the vocabulary a write needs:
+/// statuses by issue type, priorities, resolutions. A server that lacks one
+/// of these answers 404; that list is left out and the read still succeeds.
 pub async fn project_config(c: &JiraClient, project: &str) -> Result<Value, Error> {
-    Ok(json!(c.get_project(project).await?))
+    let p = c.get_project(project).await?;
+    let (statuses, priorities, resolutions) = tokio::join!(c.get_project_statuses(project), c.get_priorities(), c.get_resolutions());
+    let mut full = json!({
+        "key": p.key,
+        "name": p.name,
+        "description": p.description,
+        "issueTypes": p.issue_types,
+        "versions": p.versions,
+        "components": p.components,
+    });
+    if let Ok(statuses) = statuses {
+        let view = statuses_by_type(&statuses, &full["issueTypes"]);
+        if view.as_object().is_some_and(|view| !view.is_empty()) {
+            full["statuses"] = view;
+        }
+    }
+    for (key, list) in [("priorities", priorities), ("resolutions", resolutions)] {
+        if let Ok(list) = list {
+            full[key] = json!(list);
+        }
+    }
+    Ok(full)
+}
+
+/// Statuses by issue type, from whichever shape a server answers with: a
+/// list of issue types on Jira 7, a map keyed by issue type id on newer ones.
+fn statuses_by_type(statuses: &Value, issue_types: &Value) -> Value {
+    let name_of = |id: &str| {
+        issue_types
+            .as_array()
+            .and_then(|types| types.iter().find(|t| t["id"].as_str() == Some(id)))
+            .and_then(|t| t["name"].as_str())
+            .unwrap_or(id)
+            .to_string()
+    };
+    let entries: Vec<(String, &Value)> = match statuses.as_array() {
+        Some(types) => types.iter().filter_map(|t| Some((t["name"].as_str()?.to_string(), &t["statuses"]))).collect(),
+        None => statuses.as_object().into_iter().flatten().map(|(id, list)| (name_of(id), list)).collect(),
+    };
+    json!(entries.into_iter().map(|(name, list)| (name, names(list))).collect::<BTreeMap<String, Value>>())
+}
+
+fn names(list: &Value) -> Value {
+    list.as_array().map(|list| Value::Array(list.iter().filter_map(|item| item.get("name").cloned()).collect())).unwrap_or(Value::Null)
 }
 
 pub async fn issue_type_metadata(c: &JiraClient, project: &str, issue_type: &str) -> Result<Value, Error> {
@@ -61,8 +236,56 @@ pub async fn issue_type_metadata(c: &JiraClient, project: &str, issue_type: &str
     Ok(json!({ "project": project, "issueTypeId": id, "metadata": meta }))
 }
 
-pub async fn custom_fields(c: &JiraClient) -> Result<Value, Error> {
-    Ok(json!(c.get_fields().await?))
+/// Every field, or those whose id or name contains `query`.
+pub async fn custom_fields(c: &JiraClient, query: Option<&str>) -> Result<Value, Error> {
+    let fields = c.get_fields().await?;
+    let needle = query.map(str::trim).filter(|query| !query.is_empty()).map(str::to_lowercase);
+    Ok(json!(
+        fields
+            .into_iter()
+            .filter(|field| {
+                needle.as_ref().is_none_or(|needle| [field.id.as_deref(), field.name.as_deref()].into_iter().flatten().any(|text| text.to_lowercase().contains(needle)))
+            })
+            .collect::<Vec<_>>()
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn a_page_is_cut_from_the_newest_end() {
+        let all: Vec<Value> = (1..=25).map(|n| json!(n)).collect();
+        assert_eq!(
+            window("comments", all, Some(20), 20),
+            json!({ "startAt": 20, "maxResults": 20, "total": 25, "comments": [21, 22, 23, 24, 25] })
+        );
+        assert_eq!(window("comments", vec![], None, PAGE), json!({ "startAt": 0, "maxResults": 20, "total": 0, "comments": [] }));
+    }
+
+    #[test]
+    fn newest_first_goes_by_the_moment_then_the_id() {
+        let mut entries = vec![
+            json!({ "id": "9", "created": "2026-11-02T10:00:00.000+0800" }),
+            json!({ "id": "10", "created": "2026-11-03T10:00:00.000+0800" }),
+            json!({ "id": "12", "created": "2026-11-02T10:00:00.000+0800" }),
+            json!({ "id": "1", "created": null }),
+        ];
+        newest(&mut entries, |entry| entry["created"].as_str().map(str::to_string), |entry| entry["id"].as_str().map(str::to_string));
+        assert_eq!(entries.iter().map(|entry| entry["id"].as_str().unwrap()).collect::<Vec<_>>(), ["10", "12", "9", "1"]);
+    }
+
+    #[test]
+    fn statuses_come_from_either_shape_a_server_answers_in() {
+        let types = json!([{ "id": "1", "name": "Bug" }, { "id": "3", "name": "Task" }]);
+        let list = json!([{ "id": "1", "name": "Bug", "statuses": [{ "name": "OPEN" }, { "name": "Closed" }] }]);
+        let map = json!({ "3": [{ "name": "To Do" }] });
+        assert_eq!(statuses_by_type(&list, &types), json!({ "Bug": ["OPEN", "Closed"] }));
+        assert_eq!(statuses_by_type(&map, &types), json!({ "Task": ["To Do"] }));
+    }
 }
 
 // ---------------------------------------------------------------------------

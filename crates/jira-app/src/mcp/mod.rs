@@ -2,7 +2,9 @@
 //!
 //! Configuration comes from the environment or the config file written by
 //! `jira auth login` (see `jira_core::config`). Tool logic lives in
-//! `crate::ops` and is shared with the CLI surface.
+//! `crate::ops` and is shared with the CLI surface; so is the compact view
+//! of the read results (`crate::compact`). Whatever the view, a result is
+//! one line of JSON: its only reader is a model.
 
 use rmcp::ServiceExt;
 use rmcp::transport::stdio;
@@ -22,7 +24,7 @@ use serde_json::json;
 
 use jira_core::{Error, JiraClient, JiraConfig};
 
-use crate::ops;
+use crate::{compact::{self, Only, Projection, View}, ops};
 
 // ---------------------------------------------------------------------------
 // Tool argument structs (field docs become the schema descriptions agents see)
@@ -36,12 +38,20 @@ pub struct SearchArgs {
     pub max_results: Option<u32>,
     /// Page offset for paging through large result sets
     pub start_at: Option<u32>,
+    /// Return the complete Jira response (all fields, ids, user accounts) instead of the compact view (default false)
+    pub full: Option<bool>,
+    /// Show only these fields of the compact view: comma-separated view keys, field ids or names, e.g. "key,summary,测试结果". Not together with full
+    pub only: Option<String>,
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
 pub struct KeyArgs {
     /// Issue key, e.g. PRJ-123
     pub key: String,
+    /// Return the complete Jira response (all fields, ids, user accounts) instead of the compact view (default false)
+    pub full: Option<bool>,
+    /// Show only these fields of the compact view: comma-separated view keys, field ids or names, e.g. "key,summary,测试结果". Not together with full
+    pub only: Option<String>,
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
@@ -50,14 +60,36 @@ pub struct CommentsArgs {
     pub key: String,
     /// Page offset
     pub start_at: Option<u32>,
-    /// Maximum results per page
+    /// Comments per page (default 20, newest first)
     pub max_results: Option<u32>,
+    /// Return the complete Jira response (all fields, ids, user accounts) instead of the compact view (default false)
+    pub full: Option<bool>,
+    /// Show only these fields of the compact view: comma-separated view keys, field ids or names, e.g. "key,summary,测试结果". Not together with full
+    pub only: Option<String>,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+pub struct LogArgs {
+    /// Issue key
+    pub key: String,
+    /// Entries per page (default 20, newest first)
+    pub max_results: Option<u32>,
+    /// Skip this many entries, counting from the newest
+    pub start_at: Option<u32>,
+    /// Return the complete Jira response (all fields, ids, user accounts) instead of the compact view (default false)
+    pub full: Option<bool>,
+    /// Show only these fields of the compact view: comma-separated view keys, field ids or names, e.g. "key,summary,测试结果". Not together with full
+    pub only: Option<String>,
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
 pub struct ProjectArgs {
     /// Project key or id
     pub project: String,
+    /// Return the complete Jira response (all fields, ids, user accounts) instead of the compact view (default false)
+    pub full: Option<bool>,
+    /// Show only these fields of the compact view: comma-separated view keys, field ids or names, e.g. "key,summary,测试结果". Not together with full
+    pub only: Option<String>,
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
@@ -66,6 +98,20 @@ pub struct IssueTypeMetaArgs {
     pub project: String,
     /// Issue type id or name (name is resolved via the project config)
     pub issue_type: String,
+    /// Return the complete Jira response (all fields, ids, user accounts) instead of the compact view (default false)
+    pub full: Option<bool>,
+    /// Show only these fields of the compact view: comma-separated view keys, field ids or names, e.g. "key,summary,测试结果". Not together with full
+    pub only: Option<String>,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+pub struct FieldsArgs {
+    /// Keep only the fields whose id or name contains this text; all fields when omitted
+    pub query: Option<String>,
+    /// Return the complete Jira response (all fields, ids, user accounts) instead of the compact view (default false)
+    pub full: Option<bool>,
+    /// Show only these fields of the compact view: comma-separated view keys, field ids or names, e.g. "key,summary,测试结果". Not together with full
+    pub only: Option<String>,
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
@@ -185,16 +231,20 @@ fn mcp_error(e: &Error) -> McpError {
     )
 }
 
+/// A problem with the setup rather than with the call: nothing to retry.
+fn config_error(message: String) -> McpError {
+    McpError::new(ErrorCode::INVALID_PARAMS, message, Some(json!({ "category": "config" })))
+}
+
+/// `value` as a tool result. One line of JSON: the reader is a model, and
+/// indentation only costs tokens.
 fn ok_json(value: serde_json::Value) -> Result<CallToolResult, McpError> {
-    let text = serde_json::to_string_pretty(&value)
-        .map_err(|e| err(e.to_string()))?;
+    let text = serde_json::to_string(&value).map_err(|e| err(e.to_string()))?;
     Ok(CallToolResult::success(vec![ContentBlock::text(text)]))
 }
 
 fn client() -> Result<(JiraConfig, JiraClient), McpError> {
-    let cfg = JiraConfig::load().map_err(|m| {
-        McpError::new(ErrorCode::INVALID_PARAMS, m, Some(json!({ "category": "config" })))
-    })?;
+    let cfg = JiraConfig::load().map_err(config_error)?;
     let client = JiraClient::new(&cfg).map_err(|e| err(e.to_string()))?;
     Ok((cfg, client))
 }
@@ -205,8 +255,35 @@ where
     F: FnOnce() -> Fut,
     Fut: std::future::Future<Output = Result<serde_json::Value, Error>>,
 {
-    let value = f().await.map_err(|e| mcp_error(&e))?;
-    ok_json(value)
+    ok_json(f().await.map_err(|e| mcp_error(&e))?)
+}
+
+/// A call that cannot be answered as made, whatever the setup: the caller
+/// has to change it.
+fn invalid_params(message: String) -> McpError {
+    McpError::new(ErrorCode::INVALID_PARAMS, message, Some(json!({ "category": "invalid_params" })))
+}
+
+/// `call_ops` for a read, whose result is shown in the view asked for: the
+/// complete structure with `full=true`, the compact view cut down to the
+/// fields of `only`, or all of it.
+async fn call_read<F, Fut>(full: Option<bool>, only: Option<&str>, compact: Projection, f: F) -> Result<CallToolResult, McpError>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<serde_json::Value, Error>>,
+{
+    if full.unwrap_or(false) && only.is_some() {
+        return Err(invalid_params("full and only exclude each other: full is everything, only a choice of it".to_string()));
+    }
+    let view = View::resolve(full.unwrap_or(false)).map_err(config_error)?;
+    let only = only.and_then(Only::parse);
+    call_ops(|| async {
+        f().await.and_then(|value| match view {
+            View::Compact => compact(&value, only.as_ref()),
+            View::Full => Ok(value),
+        })
+    })
+    .await
 }
 
 #[tool_router]
@@ -249,46 +326,58 @@ impl JiraMcp {
     // Reads
     // ------------------------------------------------------------------
 
-    #[tool(description = "Search issues with JQL, e.g. \"project = PRJ AND status = Open\". Returns issues plus startAt/maxResults/total for manual paging (pass start_at to fetch the next page).")]
+    #[tool(description = r#"Search issues with JQL, e.g. "project = PRJ AND status = Open". Each issue carries key, summary, status, type, priority, assignee, labels, created, updated, description (Markdown), fixVersions, customFields by display name and commentCount (where Jira reports one), plus startAt/maxResults/total for manual paging (pass start_at to fetch the next page)."#)]
     async fn search_issues(&self, Parameters(a): Parameters<SearchArgs>) -> Result<CallToolResult, McpError> {
         let (_, c) = client()?;
-        call_ops(|| ops::search(&c, &a.jql, a.start_at, a.max_results.unwrap_or(20))).await
+        call_read(a.full, a.only.as_deref(), compact::search, || ops::search(&c, &a.jql, a.start_at, a.max_results.unwrap_or(20))).await
     }
 
-    #[tool(description = "Get one issue by key: all fields as JSON, description rendered to Markdown, attachments listed with ids (use download_attachment with those ids).")]
+    #[tool(description = r#"Get one issue by key: summary, status, type, priority, assignee and reporter (with their account names), description as Markdown, attachments with ids (use download_attachment with those ids), fixVersions, customFields by display name with their ids (an id is what update_issue writes), commentCount, worklogCount, linked issues (links) and subtasks. Comments come from get_comments, the history from get_history."#)]
     async fn get_issue(&self, Parameters(a): Parameters<KeyArgs>) -> Result<CallToolResult, McpError> {
         let (_, c) = client()?;
-        call_ops(|| ops::get_issue(&c, &a.key)).await
+        call_read(a.full, a.only.as_deref(), compact::get_issue, || ops::get_issue(&c, &a.key)).await
     }
 
-    #[tool(description = "List comments on an issue with bodies rendered to Markdown. Paginated via start_at/max_results.")]
+    #[tool(description = "List comments on an issue, newest first: author, created, updated and the body rendered to Markdown. Paginated via start_at/max_results (20 per page).")]
     async fn get_comments(&self, Parameters(a): Parameters<CommentsArgs>) -> Result<CallToolResult, McpError> {
         let (_, c) = client()?;
-        call_ops(|| ops::comments(&c, &a.key, a.start_at, a.max_results)).await
+        call_read(a.full, a.only.as_deref(), compact::comments, || ops::comments(&c, &a.key, a.start_at, a.max_results)).await
+    }
+
+    #[tool(description = "Show who changed which fields of an issue, from what to what, newest first. Paginated via start_at/max_results (20 per page).")]
+    async fn get_history(&self, Parameters(a): Parameters<LogArgs>) -> Result<CallToolResult, McpError> {
+        let (_, c) = client()?;
+        call_read(a.full, a.only.as_deref(), compact::history, || ops::history(&c, &a.key, a.start_at, a.max_results)).await
+    }
+
+    #[tool(description = "Show the time booked against an issue (author, started, time spent, comment), newest first. Paginated via start_at/max_results (20 per page).")]
+    async fn get_worklog(&self, Parameters(a): Parameters<LogArgs>) -> Result<CallToolResult, McpError> {
+        let (_, c) = client()?;
+        call_read(a.full, a.only.as_deref(), compact::worklog, || ops::worklog(&c, &a.key, a.start_at, a.max_results)).await
     }
 
     #[tool(description = "List available workflow transitions (id, name, target status) for an issue. Use before transition_issue; transition_issue also accepts names.")]
     async fn get_transitions(&self, Parameters(a): Parameters<KeyArgs>) -> Result<CallToolResult, McpError> {
         let (_, c) = client()?;
-        call_ops(|| ops::transitions(&c, &a.key)).await
+        call_read(a.full, a.only.as_deref(), compact::transitions, || ops::transitions(&c, &a.key)).await
     }
 
-    #[tool(description = "Get project overview: issue types (id + name) and versions. Use to resolve issue type ids for create_issue.")]
+    #[tool(description = "Get a project's vocabulary: issue types (id + name), versions, components, statuses per issue type, priorities and resolutions. Use to resolve issue type ids for create_issue and to write JQL.")]
     async fn get_project_config(&self, Parameters(a): Parameters<ProjectArgs>) -> Result<CallToolResult, McpError> {
         let (_, c) = client()?;
-        call_ops(|| ops::project_config(&c, &a.project)).await
+        call_read(a.full, a.only.as_deref(), compact::project, || ops::project_config(&c, &a.project)).await
     }
 
-    #[tool(description = "Get create-metadata for a project + issue type (accepts type id or name): required fields, per-field schema and allowed values. ALWAYS call this before create_issue instead of guessing field formats.")]
+    #[tool(description = r#"Get create-metadata for a project + issue type (accepts type id or name): each field with its type, whether it is required and up to 20 allowed values (only their number beyond that: name the field in only to list them all). ALWAYS call this before create_issue instead of guessing field formats."#)]
     async fn get_issue_type_metadata(&self, Parameters(a): Parameters<IssueTypeMetaArgs>) -> Result<CallToolResult, McpError> {
         let (_, c) = client()?;
-        call_ops(|| ops::issue_type_metadata(&c, &a.project, &a.issue_type)).await
+        call_read(a.full, a.only.as_deref(), compact::issue_type_metadata, || ops::issue_type_metadata(&c, &a.project, &a.issue_type)).await
     }
 
-    #[tool(description = "List all fields including custom fields with their ids, types and schemas. Prefer field ids (customfield_100xx) in create/update fields payloads.")]
-    async fn get_custom_fields(&self) -> Result<CallToolResult, McpError> {
+    #[tool(description = "List all fields including custom fields with their ids, names and types; query keeps only the fields whose id or name contain it. Prefer field ids (customfield_100xx) in create/update fields payloads.")]
+    async fn get_custom_fields(&self, Parameters(a): Parameters<FieldsArgs>) -> Result<CallToolResult, McpError> {
         let (_, c) = client()?;
-        call_ops(|| ops::custom_fields(&c)).await
+        call_read(a.full, a.only.as_deref(), compact::custom_fields, || ops::custom_fields(&c, a.query.as_deref())).await
     }
 
     // ------------------------------------------------------------------
@@ -374,8 +463,10 @@ impl ServerHandler for JiraMcp {
                  Before create/update, use get_issue_type_metadata and \
                  get_custom_fields instead of guessing field formats; \
                  prefer field ids. Writes support dry_run=true to preview \
-                 the exact request. Errors carry data.category \
-                 (config|auth|not_found|api|http|parse|io) to guide retries."
+                 the exact request. Read tools return a compact view; pass \
+                 full=true for the complete response, or only=key,summary,... for fewer fields. Errors carry \
+                 data.category (config|auth|not_found|api|http|parse|io) \
+                 to guide retries."
                     .to_string(),
             )
     }
@@ -389,4 +480,16 @@ pub async fn serve() -> anyhow::Result<()> {
         .inspect_err(|e| eprintln!("jira mcp: failed to start: {e}"))?;
     service.waiting().await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_result_is_one_line_of_json() {
+        let result = ok_json(json!({ "key": "X-1", "labels": ["登录"], "nested": { "id": "1" } })).unwrap();
+        let wire = serde_json::to_value(&result).unwrap();
+        assert_eq!(wire["content"][0]["text"], r#"{"key":"X-1","labels":["登录"],"nested":{"id":"1"}}"#);
+    }
 }

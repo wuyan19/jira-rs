@@ -138,11 +138,13 @@ try {
     $env:JIRA_CONFIG_FILE = $config
 
     # ---- reference: the UTF-8 console a user could set up by hand ---------------
+    # `jira get` prints the compact view: summary and description at the top level.
+    $get = @('get', 'X-1')
     [Console]::OutputEncoding = [Text.Encoding]::UTF8
     $utf8CodePage = [Console]::OutputEncoding.CodePage
-    $reference = ParseJson (Run @('get', 'X-1'))
-    $truthSummary = $reference.issue.fields.summary
-    $truthMarkdown = $reference.descriptionMarkdown
+    $reference = ParseJson (Run $get)
+    $truthSummary = $reference.summary
+    $truthMarkdown = $reference.description
     $truthError = (Run @('get', 'BAD-1') -MergeStderr) -join "`n"
 
     # ---- the console under test --------------------------------------------------
@@ -160,8 +162,12 @@ try {
     Check 'reference output is the expected Chinese text' ($truthSummary -ceq $summary -and $truthMarkdown -ceq $markdown) "summary '$truthSummary', markdown '$truthMarkdown'"
 
     # ---- nothing configured: what a user sees by default -------------------------
-    $obj = ParseJson (Run @('get', 'X-1'))
-    Check 'plain run shows Chinese correctly' ($obj.issue.fields.summary -ceq $truthSummary -and $obj.descriptionMarkdown -ceq $truthMarkdown) "got '$($obj.issue.fields.summary)' / '$($obj.descriptionMarkdown)'"
+    $obj = ParseJson (Run $get)
+    Check 'plain run shows Chinese correctly' ($obj.summary -ceq $truthSummary -and $obj.description -ceq $truthMarkdown) "got '$($obj.summary)' / '$($obj.description)'"
+
+    # --full is the indented layout of jira 0.1, where the same text sits deeper.
+    $obj = ParseJson (Run @('get', 'X-1', '--full'))
+    Check 'the --full view shows Chinese correctly' ($obj.issue.fields.summary -ceq $truthSummary -and $obj.descriptionMarkdown -ceq $truthMarkdown) "got '$($obj.issue.fields.summary)' / '$($obj.descriptionMarkdown)'"
 
     $dry = ParseJson (Run @('create', 'X', 'Task', $unencodable, '--dry-run'))
     Check 'JSON stays lossless for characters the code page lacks' ($dry.body.fields.summary -ceq $unencodable) "got '$($dry.body.fields.summary)'"
@@ -175,12 +181,12 @@ try {
     }
 
     # What PowerShell reads must be whatever its own encoding decodes correctly.
-    [byte[]]$wire = RawOutput @('get', 'X-1')
+    [byte[]]$wire = RawOutput $get
     $wireJson = ParseJson ([Console]::OutputEncoding.GetString($wire))
-    Check 'the bytes on the pipe decode with the console code page' ($wireJson.issue.fields.summary -ceq $truthSummary) "decoded as '$($wireJson.issue.fields.summary)'"
+    Check 'the bytes on the pipe decode with the console code page' ($wireJson.summary -ceq $truthSummary) "decoded as '$($wireJson.summary)'"
 
     $f = Join-Path $Work 'redirect.txt'
-    Run @('get', 'X-1') > $f
+    Run $get > $f
     Check 'PowerShell > redirect keeps the text' ((Get-Content $f -Raw).Contains($truthSummary)) 'summary text not found'
 
     $f = Join-Path $Work 'to-file.txt'
@@ -226,12 +232,12 @@ try {
     # ---- the knobs ---------------------------------------------------------------
     $env:JIRA_OUTPUT_ENCODING = 'utf-8'
     $forced = $null
-    $forced = (ParseJson (Run @('get', 'X-1'))).issue.fields.summary
+    $forced = (ParseJson (Run $get)).summary
     Check 'JIRA_OUTPUT_ENCODING=utf-8 turns the conversion off' ($forced -cne $truthSummary) "still converted: '$forced'"
     Remove-Item Env:JIRA_OUTPUT_ENCODING -ErrorAction SilentlyContinue
 
     [Console]::OutputEncoding = [Text.Encoding]::UTF8
-    $utf8Console = (ParseJson (Run @('get', 'X-1'))).issue.fields.summary
+    $utf8Console = (ParseJson (Run $get)).summary
     [Console]::OutputEncoding = $testEncoding
     Check 'a UTF-8 console keeps working' ($utf8Console -ceq $truthSummary) "got '$utf8Console'"
 
