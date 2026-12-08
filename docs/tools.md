@@ -254,3 +254,5 @@
 | `download_attachment` | `jira download <key> <attachment_id> [-o 目录]` |
 
 CLI 侧 `--dry-run` 对应 MCP 的 `dry_run`，`--only` 对应 `only`，`--full` 对应 `full=true`；退出码 `1=config 2=auth 3=api 4=not found` 对应上表的错误分类（`invalid_params` 在 CLI 里由参数解析拦截，退出码 2）。
+
+**排版**：MCP 的结果始终是单行 JSON。CLI 的排版随输出去向：在终端里直接查看时缩进，被管道或重定向接走（程序、脚本、Agent 在读）时单行，`--full` 也一样；`JIRA_OUTPUT_FORMAT=compact|pretty` 可强制指定。Git Bash 的独立窗口（mintty）里程序看到的是管道，想在窗口里看缩进输出，在 `~/.bashrc` 里设 `JIRA_OUTPUT_FORMAT=pretty`。

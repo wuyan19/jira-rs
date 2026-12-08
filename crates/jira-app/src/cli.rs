@@ -3,9 +3,10 @@
 //! stdout carries JSON only; diagnostics go to stderr; exit codes:
 //! 1 = config, 2 = auth, 3 = api, 4 = not found.
 //!
-//! Read commands print the compact view (`crate::compact`) on one line — cut
-//! down to the fields of `--only` — or the complete structure indented with
-//! `--full`; the other commands are small enough to print complete.
+//! Read commands print the compact view (`crate::compact`) — cut down to the
+//! fields of `--only` — or the complete structure with `--full`; the other
+//! commands are small enough to print complete. What that is printed like
+//! is decided by `crate::output`, by where it goes.
 
 use std::io::Read;
 
@@ -253,14 +254,14 @@ fn finish(result: Result<Value, Error>) {
     }
 }
 
-/// Print the result of a read: the compact view on one line — cut down to
-/// the fields of `--only` — or, with `--full`, the complete structure
-/// indented.
+/// Print the result of a read: the compact view — cut down to the fields of
+/// `--only` — or, with `--full`, the complete structure. How it is laid out
+/// is not the result's business: that follows where it goes.
 fn finish_view(result: Result<Value, Error>, scope: &Scope, compact: Projection) {
     match result {
         Ok(value) => match scope.view {
             View::Compact => match compact(&value, scope.only.as_ref()) {
-                Ok(view) => output::json_compact(&view),
+                Ok(view) => output::json(&view),
                 Err(e) => finish(Err(e)),
             },
             View::Full => output::json(&compact::complete(value)),
@@ -315,6 +316,10 @@ fn parse_fields(s: &Option<String>) -> Option<Value> {
 /// Execute a non-MCP subcommand. `Command::Mcp` is dispatched in `main`
 /// before this point (MCP must start without requiring config).
 pub async fn run(command: Command) {
+    if let Err(m) = output::init() {
+        output::error(&format!("config error: {m}"));
+        std::process::exit(1);
+    }
     match command {
         Command::Mcp => unreachable!("dispatched in main before config resolution"),
         Command::Upgrade { check, force } => crate::upgrade::run(check, force).await,

@@ -31,4 +31,5 @@ sh -c "$(curl -fsSL https://raw.githubusercontent.com/wuyan19/jira-rs/main/scrip
 - 评论、历史、工时默认一页 20 条、最新在前（`-n`、`--start-at` 翻页）。**行为变更**：0.1 的 `comments` 一次返回全部、最早在前。
 - 创建元数据里超过 20 个可选值的字段只给数量，`--only <字段>` 取完整列表；`fields` 支持按名称过滤（`jira fields 功能` / `query`）。
 - `project` 扩成项目词汇表：各工单类型的状态、优先级、解决结果。
+- CLI 的 JSON 排版随输出去向：直接在终端里查看时缩进，被管道或重定向接走时单行（`--full` 也一样）；`JIRA_OUTPUT_FORMAT=compact|pretty` 可强制。
 - 读 Jira 文本时有序列表和表格正确转成 Markdown；写回时 Markdown 的有序列表和表格也转成 Jira 格式。

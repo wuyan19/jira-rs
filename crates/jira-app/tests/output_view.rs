@@ -64,7 +64,7 @@ fn a_read_shows_the_compact_view_unless_asked_for_the_complete_structure() {
             "names": { "customfield_10800": "测试环境描述" },
         })
     );
-    assert!(lines(&flag) > 1, "the complete structure is indented");
+    assert_eq!(lines(&flag), 1, "into a pipe, the complete structure is on one line as well");
 
     let setting = jira(&base, Some("full"), &["get", "X-1"]);
     assert_eq!(setting.stdout, flag.stdout, "JIRA_OUTPUT=full is the same as --full");
@@ -242,6 +242,26 @@ fn a_named_field_that_is_empty_is_shown_as_empty() {
     assert!(String::from_utf8_lossy(&out.stderr).contains("'descripton'"));
 }
 
+/// The layout follows where the output goes; `JIRA_OUTPUT_FORMAT` overrides
+/// it, and is checked before anything is requested.
+#[test]
+fn the_layout_is_decided_by_the_destination_unless_set() {
+    let base = fake_jira(vec![("/rest/api/2/issue/X-1?expand=names,schema", issue().to_string())]);
+    let args = ["get", "X-1"];
+    // These tests read the output through a pipe, as a program or a model would.
+    assert_eq!(lines(&jira(&base, None, &args)), 1);
+    let pretty = jira_in(&base, None, Some("pretty"), &args);
+    assert!(lines(&pretty) > 10, "indented for whoever asks for it");
+    assert_eq!(stdout(&pretty, &args), stdout(&jira(&base, None, &args), &args), "the same JSON either way");
+    assert_eq!(lines(&jira_in(&base, None, Some("compact"), &args)), 1);
+    // A setting that names neither layout is a config error, and is so before Jira is asked.
+    let out = jira_in("http://127.0.0.1:9", None, Some("everything"), &args);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("config error") && err.contains("JIRA_OUTPUT_FORMAT"), "{err}");
+}
+
 /// A Jira that answers each request with the body of the route its path (and
 /// query string) begins with, and nothing else.
 fn fake_jira(routes: Vec<(&'static str, String)>) -> String {
@@ -286,6 +306,11 @@ fn request_target(mut stream: TcpStream) -> String {
 /// Run `jira` with `args` against the Jira at `base`, `JIRA_OUTPUT` set to
 /// `setting`.
 fn jira(base: &str, setting: Option<&str>, args: &[&str]) -> Output {
+    jira_in(base, setting, None, args)
+}
+
+/// `jira` with `JIRA_OUTPUT_FORMAT` set to `format` as well.
+fn jira_in(base: &str, setting: Option<&str>, format: Option<&str>, args: &[&str]) -> Output {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_jira"));
     cmd.args(args)
         .env("JIRA_URL", base)
@@ -300,6 +325,11 @@ fn jira(base: &str, setting: Option<&str>, args: &[&str]) -> Output {
     match setting {
         Some(setting) => cmd.env("JIRA_OUTPUT", setting),
         None => cmd.env_remove("JIRA_OUTPUT"),
+    };
+    // Whatever the terminal running the tests is set to is not a test's business.
+    match format {
+        Some(format) => cmd.env("JIRA_OUTPUT_FORMAT", format),
+        None => cmd.env_remove("JIRA_OUTPUT_FORMAT"),
     };
     cmd.output().unwrap()
 }

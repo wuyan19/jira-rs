@@ -14,10 +14,15 @@
 //! code page cannot represent become `\uXXXX` escapes inside JSON, so no
 //! data is lost. The MCP server does not use this module.
 //!
-//! All CLI printing goes through [`json`], [`json_compact`], [`error`] and
-//! [`progress`]; CI rejects raw `print!`-style macros in the CLI modules.
+//! All CLI printing goes through [`json`], [`error`] and [`progress`]; CI
+//! rejects raw `print!`-style macros in the CLI modules.
+//!
+//! The layout of the JSON follows where it goes. To a terminal — a person
+//! reading — it is indented; into a pipe or a file — a program, a script, a
+//! model — it is on one line, since there the whitespace only costs
+//! something. `JIRA_OUTPUT_FORMAT` overrides the choice.
 
-use std::{borrow::Cow, io::{ErrorKind, Write}};
+use std::{borrow::Cow, io::{ErrorKind, IsTerminal, Write}, sync::OnceLock};
 
 use serde_json::Value;
 
@@ -27,14 +32,56 @@ enum Stream {
     Stderr,
 }
 
-/// Print `value` as indented JSON on stdout.
-pub fn json(value: &Value) {
-    print(&serde_json::to_string_pretty(value).unwrap());
+/// How the JSON on stdout is laid out.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Layout {
+    /// One line.
+    OneLine,
+    /// Indented.
+    Indented,
 }
 
-/// Print `value` as JSON on a single line (the compact view of a read).
-pub fn json_compact(value: &Value) {
-    print(&serde_json::to_string(value).unwrap());
+impl Layout {
+    /// What `JIRA_OUTPUT_FORMAT` asks for; `None` leaves it to the output.
+    fn from_setting(setting: Option<&str>) -> Result<Option<Self>, String> {
+        match setting.map(str::trim) {
+            None | Some("") => Ok(None),
+            Some(s) if s.eq_ignore_ascii_case("compact") => Ok(Some(Self::OneLine)),
+            Some(s) if s.eq_ignore_ascii_case("pretty") => Ok(Some(Self::Indented)),
+            Some(s) => Err(format!("JIRA_OUTPUT_FORMAT must be \"compact\" or \"pretty\", not \"{s}\"")),
+        }
+    }
+
+    /// Where the output is not told: indented for a terminal, one line for
+    /// everything else.
+    fn by_destination(terminal: bool) -> Self {
+        if terminal { Self::Indented } else { Self::OneLine }
+    }
+
+    fn resolve() -> Result<Self, String> {
+        Ok(Self::from_setting(std::env::var("JIRA_OUTPUT_FORMAT").ok().as_deref())?
+            .unwrap_or_else(|| Self::by_destination(std::io::stdout().is_terminal())))
+    }
+}
+
+static LAYOUT: OnceLock<Layout> = OnceLock::new();
+
+/// Fix the layout, before anything is requested or written: a setting that
+/// names neither layout is a config error, and a write must not go through
+/// only for its result to fail on the way out.
+pub fn init() -> Result<(), String> {
+    let _ = LAYOUT.set(Layout::resolve()?);
+    Ok(())
+}
+
+/// Print `value` as JSON on stdout: indented for a person at a terminal, on
+/// one line for whatever else reads it.
+pub fn json(value: &Value) {
+    let text = match LAYOUT.get() {
+        Some(Layout::Indented) => serde_json::to_string_pretty(value),
+        _ => serde_json::to_string(value),
+    };
+    print(&text.unwrap());
 }
 
 fn print(text: &str) {
@@ -299,5 +346,16 @@ mod tests {
         let escaped = escape_unencodable(&text, |c| c.is_ascii());
         assert!(escaped.is_ascii());
         assert_eq!(serde_json::from_str::<Value>(&escaped).unwrap(), original);
+    }
+
+    #[test]
+    fn the_layout_follows_the_setting_then_the_destination() {
+        assert_eq!(Layout::from_setting(None), Ok(None));
+        assert_eq!(Layout::from_setting(Some(" ")), Ok(None), "blank leaves it to the output");
+        assert_eq!(Layout::from_setting(Some("compact")), Ok(Some(Layout::OneLine)));
+        assert_eq!(Layout::from_setting(Some(" Pretty ")), Ok(Some(Layout::Indented)));
+        assert!(Layout::from_setting(Some("everything")).unwrap_err().contains("JIRA_OUTPUT_FORMAT"));
+        assert_eq!(Layout::by_destination(true), Layout::Indented);
+        assert_eq!(Layout::by_destination(false), Layout::OneLine);
     }
 }
