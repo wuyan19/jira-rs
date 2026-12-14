@@ -20,7 +20,7 @@ use rmcp::{
     tool, tool_handler, tool_router,
 };
 use serde::Deserialize;
-use serde_json::json;
+use serde_json::{json, Map, Value};
 
 use jira_core::{Error, JiraClient, JiraConfig};
 
@@ -29,6 +29,64 @@ use crate::{compact::{self, Only, Projection, View}, ops};
 // ---------------------------------------------------------------------------
 // Tool argument structs (field docs become the schema descriptions agents see)
 // ---------------------------------------------------------------------------
+
+/// The `fields` argument of the write tools: a JSON object of what to set.
+///
+/// The schema says "object", which tells a client what to send. What arrives
+/// is checked all the same. A client that sends the object as a string of
+/// JSON, or wrapped the way Jira's own API takes it, is understood; anything
+/// else is an error. Dropping what was not an object — what used to happen —
+/// made an update say there was nothing to do, and created an issue without
+/// the fields it was meant to carry.
+#[derive(Debug, schemars::JsonSchema)]
+// Spelled out where a client reads it, not behind a `$ref`: not every client follows those.
+#[schemars(with = "std::collections::BTreeMap<String, serde_json::Value>", inline)]
+pub struct Fields(Map<String, Value>);
+
+impl Fields {
+    fn value(&self) -> Value {
+        Value::Object(self.0.clone())
+    }
+}
+
+impl<'de> Deserialize<'de> for Fields {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Read;
+        impl<'de> serde::de::Visitor<'de> for Read {
+            type Value = Fields;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+                formatter.write_str("a JSON object of the fields to set, e.g. {\"labels\":[\"x\"]}")
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, map: A) -> Result<Fields, A::Error> {
+                let fields = Map::<String, Value>::deserialize(serde::de::value::MapAccessDeserializer::new(map))?;
+                Ok(Fields(inner(fields)))
+            }
+
+            // A client that sends the object as a string of JSON means the object.
+            fn visit_str<E: serde::de::Error>(self, text: &str) -> Result<Fields, E> {
+                match serde_json::from_str::<Value>(text) {
+                    Ok(Value::Object(fields)) => Ok(Fields(inner(fields))),
+                    _ => Err(E::invalid_value(serde::de::Unexpected::Str(text), &self)),
+                }
+            }
+        }
+        deserializer.deserialize_any(Read)
+    }
+}
+
+/// Jira's own API takes `{"fields":{…}}`: a client that copies that shape
+/// means the inner object.
+fn inner(mut fields: Map<String, Value>) -> Map<String, Value> {
+    match (fields.len(), fields.get("fields")) {
+        (1, Some(Value::Object(_))) => match fields.remove("fields") {
+            Some(Value::Object(fields)) => fields,
+            _ => unreachable!("just checked"),
+        },
+        _ => fields,
+    }
+}
 
 #[derive(Deserialize, schemars::JsonSchema)]
 pub struct SearchArgs {
@@ -125,7 +183,7 @@ pub struct CreateArgs {
     /// Description in Markdown (converted to ADF)
     pub description_md: Option<String>,
     /// Extra/override fields as a JSON object, e.g. {"labels":["x"],"priority":{"name":"High"},"customfield_10001":3}
-    pub fields: Option<serde_json::Value>,
+    pub fields: Option<Fields>,
     /// Preview the exact request body without sending (default false)
     pub dry_run: Option<bool>,
 }
@@ -139,7 +197,7 @@ pub struct UpdateArgs {
     /// New description in Markdown (replaces the old one)
     pub description_md: Option<String>,
     /// Fields to set as a JSON object (assignee, priority, labels, custom fields by id)
-    pub fields: Option<serde_json::Value>,
+    pub fields: Option<Fields>,
     /// Preview the exact request body without sending (default false)
     pub dry_run: Option<bool>,
 }
@@ -221,6 +279,9 @@ fn mcp_error(e: &Error) -> McpError {
         }
         Error::Api { status, .. } => ("api", Some(status.as_u16())),
         Error::Http(_) => ("http", None),
+        Error::InvalidInput(m) => {
+            return McpError::new(ErrorCode::INVALID_PARAMS, m.clone(), Some(json!({ "category": "invalid_params" })));
+        }
         Error::Parse(_) => ("parse", None),
         Error::Io(_) => ("io", None),
     };
@@ -384,9 +445,10 @@ impl JiraMcp {
     // Writes (dry_run-aware)
     // ------------------------------------------------------------------
 
-    #[tool(description = "Create an issue. description_md is Markdown (converted to ADF). fields: optional JSON object merged over the defaults — labels, assignee {name|accountId}, priority {name}, custom fields by id. Set dry_run=true to see the exact request body without sending.")]
+    #[tool(description = "Create an issue. description_md is Markdown (converted to Jira's markup). fields: a JSON object, not a string, merged over the defaults — labels, assignee {name|accountId}, priority {name}, custom fields by id. Set dry_run=true to see the exact request body without sending.")]
     async fn create_issue(&self, Parameters(a): Parameters<CreateArgs>) -> Result<CallToolResult, McpError> {
         let (cfg, c) = client()?;
+        let fields = a.fields.as_ref().map(Fields::value);
         call_ops(|| {
             ops::create_issue(
                 &c,
@@ -395,23 +457,24 @@ impl JiraMcp {
                 &a.issue_type,
                 &a.summary,
                 a.description_md.as_deref(),
-                a.fields.as_ref(),
+                fields.as_ref(),
                 a.dry_run.unwrap_or(false),
             )
         })
         .await
     }
 
-    #[tool(description = "Update an issue: change summary/description (Markdown) and/or any fields via the JSON object (assignee, priority, labels, custom fields by id). At least one change is required. Set dry_run=true to preview the request body.")]
+    #[tool(description = "Update an issue: change summary/description (Markdown) and/or set fields, a JSON object and not a string (assignee, priority, labels, custom fields by id). At least one change is required. Set dry_run=true to preview the request body.")]
     async fn update_issue(&self, Parameters(a): Parameters<UpdateArgs>) -> Result<CallToolResult, McpError> {
         let (_, c) = client()?;
+        let fields = a.fields.as_ref().map(Fields::value);
         call_ops(|| {
             ops::update_issue(
                 &c,
                 &a.key,
                 a.summary.as_deref(),
                 a.description_md.as_deref(),
-                a.fields.as_ref(),
+                fields.as_ref(),
                 a.dry_run.unwrap_or(false),
             )
         })
@@ -485,6 +548,34 @@ pub async fn serve() -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fields_are_an_object_however_the_client_sends_them() {
+        let read = |text: &str| serde_json::from_str::<Fields>(text).map(|fields| fields.value()).map_err(|e| e.to_string());
+        assert_eq!(read(r#"{"labels":["x"],"customfield_10001":3}"#), Ok(json!({"labels":["x"],"customfield_10001":3})));
+        assert_eq!(read(r#""{\"labels\":[\"x\"]}""#), Ok(json!({"labels":["x"]})), "sent as a string of JSON");
+        // Wrapped the way Jira's own API takes it — unwrapped only like this, around an object.
+        assert_eq!(read(r#"{"fields":{"labels":["x"]}}"#), Ok(json!({"labels":["x"]})));
+        assert_eq!(read(r#"{"fields":{"labels":["x"]},"priority":{"name":"High"}}"#), Ok(json!({"fields":{"labels":["x"]},"priority":{"name":"High"}})));
+        assert_eq!(read(r#"{"fields":"x"}"#), Ok(json!({"fields":"x"})));
+        // An object is an object: what Jira makes of it is Jira's to say.
+        assert_eq!(read(r#"{"name":"labels","value":["x"]}"#), Ok(json!({"name":"labels","value":["x"]})));
+        for wrong in [r#"["labels"]"#, r#"[{"name":"labels","value":["x"]}]"#, r#""labels""#, r#""[\"labels\"]""#, "7", "true", r#"{"#] {
+            assert!(read(wrong).is_err(), "{wrong}");
+        }
+    }
+
+    #[test]
+    fn the_schema_tells_a_client_that_fields_is_an_object() {
+        for schema in [schemars::schema_for!(CreateArgs), schemars::schema_for!(UpdateArgs)] {
+            let fields = schema.to_value()["properties"]["fields"].clone();
+            let text = fields.to_string();
+            assert!(!text.contains("$ref"), "behind a reference: {text}");
+            let types: Vec<&str> = fields["type"].as_array().map(|types| types.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
+            assert!(types.contains(&"object") && types.contains(&"null"), "{text}");
+            assert_eq!(fields["additionalProperties"], true, "{text}");
+        }
+    }
 
     #[test]
     fn a_result_is_one_line_of_json() {

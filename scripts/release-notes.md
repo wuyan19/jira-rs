@@ -14,6 +14,10 @@ sh -c "$(curl -fsSL https://raw.githubusercontent.com/wuyan19/jira-rs/main/scrip
 
 已安装用户执行 `jira upgrade` 升级。国内网络（加速站 / 代理）、手工下载与校验见 [README](https://github.com/wuyan19/jira-rs#安装)。
 
+## 0.2.1 修复
+
+MCP 的 `create_issue` / `update_issue` 里 `fields` 传成字符串时被悄悄忽略——表现为 `nothing to update`，或者工单建了、字段没写。现在 schema 明确它是对象，字符串形式也能识别，其他形状明确报错（`invalid_params`）。CLI 的 `--fields` 同样校验。
+
 ## 从 0.1.x 升级
 
 **破坏性变更（0.2.0）**：读命令（`get / search / comments / transitions / project / issue-type-meta / fields`）默认改为输出**精简视图**——只含 Agent 用得上的字段，不输出 null 与空值，正文为 Markdown，被管道或重定向接走时是单行 JSON。MCP 的读工具同理，且所有工具结果都改为单行。描述、附件 id、类型/版本/流转 id 都保留，体积通常只有原来的几分之一。

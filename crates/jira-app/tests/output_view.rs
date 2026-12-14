@@ -1,14 +1,17 @@
-//! What `jira` prints for a read, end to end: the compact view by default,
-//! the complete structure with `--full` or `JIRA_OUTPUT=full`.
+//! What `jira` does, end to end: what it prints for a read — the compact
+//! view by default, the complete structure with `--full` or `JIRA_OUTPUT=full`
+//! — and what it sends for a write.
 //!
 //! The Jira behind it is a fake on 127.0.0.1 and the configuration comes from
 //! the environment alone, so no real server is reached and no real config
 //! file is read.
 
 use std::{
+    collections::BTreeMap,
     io::{Read, Write},
     net::{TcpListener, TcpStream},
-    process::{Command, Output},
+    process::{Command, Output, Stdio},
+    sync::{Arc, Mutex},
 };
 
 use serde_json::{json, Value};
@@ -311,17 +314,8 @@ fn jira(base: &str, setting: Option<&str>, args: &[&str]) -> Output {
 
 /// `jira` with `JIRA_OUTPUT_FORMAT` set to `format` as well.
 fn jira_in(base: &str, setting: Option<&str>, format: Option<&str>, args: &[&str]) -> Output {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_jira"));
-    cmd.args(args)
-        .env("JIRA_URL", base)
-        .env("JIRA_USER", "tester")
-        .env("JIRA_API_TOKEN", "secret")
-        .env("JIRA_TIMEOUT_SECS", "30")
-        // The environment alone configures the client. Should that ever
-        // change, the file it falls back to is one that does not exist.
-        .env("JIRA_CONFIG_FILE", std::env::temp_dir().join(format!("jira-output-view-{}/config.toml", std::process::id())))
-        .env_remove("JIRA_EMAIL")
-        .env_remove("JIRA_AUTH_TYPE");
+    let mut cmd = jira_command(base);
+    cmd.args(args);
     match setting {
         Some(setting) => cmd.env("JIRA_OUTPUT", setting),
         None => cmd.env_remove("JIRA_OUTPUT"),
@@ -344,4 +338,119 @@ fn stdout(out: &Output, args: &[&str]) -> Value {
 
 fn lines(out: &Output) -> usize {
     String::from_utf8_lossy(&out.stdout).lines().count()
+}
+
+/// `jira` set up to talk to the Jira at `base` and to nothing else.
+fn jira_command(base: &str) -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_jira"));
+    cmd.env("JIRA_URL", base)
+        .env("JIRA_USER", "tester")
+        .env("JIRA_API_TOKEN", "secret")
+        .env("JIRA_TIMEOUT_SECS", "30")
+        // The environment alone configures the client. Should that ever
+        // change, the file it falls back to is one that does not exist.
+        .env("JIRA_CONFIG_FILE", std::env::temp_dir().join(format!("jira-output-view-{}/config.toml", std::process::id())))
+        .env_remove("JIRA_EMAIL")
+        .env_remove("JIRA_AUTH_TYPE");
+    cmd
+}
+
+/// A Jira that notes down every request it gets — method, target, body — and
+/// answers each the way a write is answered.
+fn recording_jira() -> (String, Arc<Mutex<Vec<(String, String, String)>>>) {
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let seen = Arc::clone(&log);
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            seen.lock().unwrap().push(read_request(stream.try_clone().unwrap()));
+            let body = r#"{"id":"1","key":"X-9"}"#;
+            let _ = stream.write_all(
+                format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes(),
+            );
+        }
+    });
+    (base, log)
+}
+
+/// One HTTP request as it arrives: its method, its target, its body.
+fn read_request(mut stream: TcpStream) -> (String, String, String) {
+    let mut head = Vec::new();
+    while !head.ends_with(b"\r\n\r\n") {
+        let mut byte = [0u8; 1];
+        match stream.read(&mut byte) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => head.push(byte[0]),
+        }
+    }
+    let head = String::from_utf8_lossy(&head).into_owned();
+    let mut words = head.split_whitespace();
+    let (method, target) = (words.next().unwrap_or_default().to_string(), words.next().unwrap_or_default().to_string());
+    let length = head
+        .lines()
+        .find_map(|line| line.to_ascii_lowercase().strip_prefix("content-length:").map(|length| length.trim().parse::<usize>().unwrap_or(0)))
+        .unwrap_or(0);
+    let mut body = vec![0u8; length];
+    let _ = stream.read_exact(&mut body);
+    (method, target, String::from_utf8_lossy(&body).into_owned())
+}
+
+/// What `jira mcp` answers to `messages` over stdio, by their id.
+fn talk_mcp(base: &str, messages: Vec<Value>) -> BTreeMap<u64, Value> {
+    let mut server = jira_command(base).arg("mcp").stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+    let input = messages.iter().map(|message| format!("{message}\n")).collect::<String>();
+    // Closing stdin is what ends the server.
+    server.stdin.take().unwrap().write_all(input.as_bytes()).unwrap();
+    let mut out = Vec::new();
+    server.stdout.take().unwrap().read_to_end(&mut out).unwrap();
+    String::from_utf8_lossy(&out)
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter_map(|message| message["id"].as_u64().map(|id| (id, message)))
+        .collect()
+}
+
+/// The `fields` of a write reach the request however an MCP client passed
+/// them; what is no object at all is refused, never dropped.
+#[test]
+fn the_fields_of_a_write_are_sent_not_dropped() {
+    let (base, requests) = recording_jira();
+    let call = |id: u64, name: &str, arguments: Value| json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": name, "arguments": arguments}});
+    let replies = talk_mcp(
+        &base,
+        vec![
+            json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "t", "version": "0"}}}),
+            json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+            call(2, "update_issue", json!({"key": "X-1", "fields": {"labels": ["x"]}})),
+            call(3, "update_issue", json!({"key": "X-1", "fields": "{\"labels\":[\"y\"]}"})),
+            call(4, "create_issue", json!({"project": "X", "issue_type": "1", "summary": "s", "fields": {"fields": {"labels": ["z"]}}})),
+            call(5, "update_issue", json!({"key": "X-1", "fields": [{"name": "labels", "value": ["w"]}]})),
+            call(6, "create_issue", json!({"project": "X", "issue_type": "1", "summary": "s", "fields": "labels"})),
+        ],
+    );
+    // The server takes the calls as they come, so the order of arrival is nobody's to rely on.
+    let sent = requests.lock().unwrap().clone();
+    assert_eq!(sent.len(), 3, "nothing goes out for what is refused: {sent:?}");
+    let fields = |request: &(String, String, String)| serde_json::from_str::<Value>(&request.2).unwrap()["fields"].clone();
+    let mut updates: Vec<Value> = sent.iter().filter(|request| request.0 == "PUT").map(|request| fields(request)).collect();
+    updates.sort_by(|a, b| a.to_string().cmp(&b.to_string()));
+    assert_eq!(updates, vec![json!({"labels": ["x"]}), json!({"labels": ["y"]})], "the second sent as a string of JSON");
+    assert!(sent.iter().filter(|request| request.0 == "PUT").all(|request| request.1 == "/rest/api/2/issue/X-1"));
+    let created = sent.iter().find(|request| request.0 == "POST").expect("the create went out");
+    assert_eq!((&fields(created)["labels"], &fields(created)["summary"]), (&json!(["z"]), &json!("s")), "wrapped the way Jira's API takes it");
+    for id in [5, 6] {
+        let reply = &replies[&id];
+        let text = reply["result"]["content"][0]["text"].as_str().unwrap_or_default();
+        assert_eq!(reply["result"]["isError"], json!(true), "{reply}");
+        assert!(text.contains("expected a JSON object"), "{text}");
+    }
+    // The CLI refuses the same shapes before anything is requested; a dry run sends nothing.
+    let out = jira(&base, None, &["update", "X-1", "--fields", "[\"labels\"]", "--dry-run"]);
+    assert_eq!(out.status.code(), Some(1));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("invalid input") && err.contains("not an array"), "{err}");
+    let args = ["update", "X-1", "--fields", "{\"labels\":[\"x\"]}", "--dry-run"];
+    assert_eq!(stdout(&jira(&base, None, &args), &args)["body"]["fields"], json!({"labels": ["x"]}));
+    assert_eq!(requests.lock().unwrap().len(), 3);
 }

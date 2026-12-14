@@ -116,7 +116,7 @@ CLI 同步暴露：`get / search / comments / history / worklog / transitions / 
 - 裸跑 `jira` 打印帮助并退出；`mcp` 永远是显式子命令，不会意外挂住 stdin
 - MCP 模式下 stdout 被 rmcp 传输层独占
 - `test_auth`（MCP tool）与 `auth status --verify`（CLI）输出含 `configSource`，标明 env / file(path)
-- 写操作（create/update/move/comment）支持 `--dry-run` / `dry_run=true`：返回将发送的确切请求体而不发送
+- 写操作（create/update/move/comment）支持 `--dry-run` / `dry_run=true`：返回将发送的确切请求体而不发送。`--fields` / `fields` 必须是 JSON 对象，形状不对报 `invalid_params`，不会被忽略
 - MCP 错误带 `data.category`（config|auth|not_found|api|http|parse|io|invalid_params），Agent 据此决定重试/改配置/问人
 - `jira upgrade [--check]` 输出 JSON，`status` 取值 `up_to_date` / `update_available` / `newer_than_release`
 - 输出编码无需配置：Windows PowerShell 读取外部程序的输出时按控制台代码页解码（国内默认 936），所以 `jira` 由 PowerShell 启动、且输出交给它读取（存进变量、接管道、重定向）时，自动按该代码页输出，代码页表示不了的字符在 JSON 中转义，内容不丢失。直接显示在终端、由 cmd 或 Git Bash 启动、MCP 传输都不做转换。只有经 PowerShell 再经其他程序间接启动（如 `cmd /c jira …`、`cargo run -- …`）时认不出 PowerShell，也不做转换；需要时可用 `JIRA_OUTPUT_ENCODING=utf-8` 关闭转换

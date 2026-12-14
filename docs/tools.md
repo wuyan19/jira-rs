@@ -28,11 +28,11 @@
 | `config` | 未登录或配置缺失 | 引导运行 `jira auth login` |
 | `auth` | 凭据无效（401/403） | 停止重试，问用户 |
 | `not_found` | 工单、项目、字段或流转不存在；`only` 里有对不上的名字 | 按错误消息里列出的可用值修正 |
-| `invalid_params` | 参数组合无效（如同时传 `full` 和 `only`） | 改参数后重试 |
+| `invalid_params` | 参数无效：`full` 与 `only` 同传、`fields` 不是 JSON 对象、没有任何可更新的内容 | 按错误消息改参数后重试 |
 | `api` | Jira 拒绝请求（含字段校验失败），附 `status` | 按错误消息修正后重试 |
 | `http` / `io` / `parse` | 网络、文件或响应异常 | 可重试 |
 
-**字段逃生舱**：`create_issue` / `update_issue` 的 `fields` 接受任意 JSON 对象，直接合并进请求（优先级高于专用参数）。自定义字段用字段 id（`customfield_100xx`，从 `get_custom_fields` 查，`get_issue` 的 `customFields` 里也带）。assignee 的写法按部署类型：Data Center 用 `{"name": "账号"}`，Cloud 用 `{"accountId": "..."}`。
+**字段逃生舱**：`create_issue` / `update_issue` 的 `fields` 接受任意 JSON 对象，直接合并进请求（优先级高于专用参数）。`fields` 要传**对象本身**，如 `{"labels":["x"],"priority":{"name":"High"}}`，不要传成字符串；传成了 JSON 字符串、或照 Jira API 的样子包了一层 `{"fields":{…}}` 的也能识别。其他形状（数组、普通字符串）报 `invalid_params`，不会被悄悄忽略。自定义字段用字段 id（`customfield_100xx`，从 `get_custom_fields` 查，`get_issue` 的 `customFields` 里也带）。assignee 的写法按部署类型：Data Center 用 `{"name": "账号"}`，Cloud 用 `{"accountId": "..."}`。
 
 **文本格式**：`description_md`、`body_md`、`comment_md` 收 Markdown，自动转为 Jira 所需格式，标题、有序/无序列表、表格、代码块都会转换。读方向的描述、评论和文本类自定义字段也以 Markdown 返回（精简视图里的字段名是 `description`、`body`）。
 
@@ -253,6 +253,6 @@
 | `attach_file` | `jira attach <key> <file>` |
 | `download_attachment` | `jira download <key> <attachment_id> [-o 目录]` |
 
-CLI 侧 `--dry-run` 对应 MCP 的 `dry_run`，`--only` 对应 `only`，`--full` 对应 `full=true`；退出码 `1=config 2=auth 3=api 4=not found` 对应上表的错误分类（`invalid_params` 在 CLI 里由参数解析拦截，退出码 2）。
+CLI 侧 `--dry-run` 对应 MCP 的 `dry_run`，`--only` 对应 `only`，`--full` 对应 `full=true`；退出码 `1=config 2=auth 3=api 4=not found` 对应上表的错误分类（`invalid_params` 在 CLI 里：`--only` 与 `--full` 同用由参数解析拦截，退出码 2；`--fields` 不是对象、没有可更新的内容，退出码 1）。
 
 **排版**：MCP 的结果始终是单行 JSON。CLI 的排版随输出去向：在终端里直接查看时缩进，被管道或重定向接走（程序、脚本、Agent 在读）时单行，`--full` 也一样；`JIRA_OUTPUT_FORMAT=compact|pretty` 可强制指定。Git Bash 的独立窗口（mintty）里程序看到的是管道，想在窗口里看缩进输出，在 `~/.bashrc` 里设 `JIRA_OUTPUT_FORMAT=pretty`。

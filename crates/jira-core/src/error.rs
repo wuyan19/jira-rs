@@ -20,6 +20,10 @@ pub enum Error {
     #[error("invalid response: {0}")]
     Parse(String),
 
+    /// The call cannot be made as it is; the caller has to change it.
+    #[error("invalid input: {0}")]
+    InvalidInput(String),
+
     #[error("io error: {0}")]
     Io(String),
 

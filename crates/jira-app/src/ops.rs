@@ -294,6 +294,23 @@ mod tests {
 // Writes (dry_run-aware)
 // ---------------------------------------------------------------------------
 
+/// `fields` has to be an object. Anything else used to be dropped without a
+/// word: an update then said there was nothing to do, and an issue was
+/// created without the fields it was meant to carry.
+fn fields_object(fields: Option<&Value>) -> Result<(), Error> {
+    let kind = match fields {
+        None | Some(Value::Object(_)) => return Ok(()),
+        Some(Value::String(_)) => "a string",
+        Some(Value::Array(_)) => "an array",
+        Some(Value::Number(_)) => "a number",
+        Some(Value::Bool(_)) => "a boolean",
+        Some(Value::Null) => "null",
+    };
+    Err(Error::InvalidInput(format!(
+        "`fields` must be a JSON object, e.g. {{\"labels\":[\"x\"]}}, not {kind}"
+    )))
+}
+
 pub async fn create_issue(
     c: &JiraClient,
     base_url: &str,
@@ -304,6 +321,7 @@ pub async fn create_issue(
     fields: Option<&Value>,
     dry_run: bool,
 ) -> Result<Value, Error> {
+    fields_object(fields)?;
     let f = build_create_fields(project, issue_type, summary, description_md, fields);
     if dry_run {
         return Ok(json!({ "dryRun": true, "method": "POST", "path": "/rest/api/2/issue", "body": { "fields": f } }));
@@ -327,9 +345,10 @@ pub async fn update_issue(
     fields: Option<&Value>,
     dry_run: bool,
 ) -> Result<Value, Error> {
+    fields_object(fields)?;
     let f = build_update_fields(summary, description_md, fields);
     if f.as_object().is_none_or(|o| o.is_empty()) {
-        return Err(Error::Parse("nothing to update: provide summary / description-md / fields".into()));
+        return Err(Error::InvalidInput("nothing to update: provide summary / description-md / fields".into()));
     }
     if dry_run {
         return Ok(json!({ "dryRun": true, "method": "PUT", "path": format!("/rest/api/2/issue/{key}"), "body": { "fields": f } }));
